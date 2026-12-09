@@ -1,4 +1,4 @@
-//! `hwb` — Minimal Headless W&B for Agents: `render`, `zoom`, `summary`, `gallery`.
+//! `hwb` — Headless ML Research Visualization Tools: `render`, `zoom`, `summary`, `gallery`.
 
 mod data;
 mod expr;

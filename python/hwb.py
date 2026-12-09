@@ -1,4 +1,4 @@
-"""Minimal zero-dependency drop-in logger for `hwb` (Headless W&B for Agents).
+"""Minimal zero-dependency file-backed telemetry logger for `hwb` (Headless ML Research Visualization Tools).
 
 Usage:
     import hwb
