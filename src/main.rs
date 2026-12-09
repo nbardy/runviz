@@ -5,6 +5,7 @@ mod expr;
 mod render;
 mod summary;
 mod toon;
+mod webp_fast;
 
 use std::env;
 use std::fs;
@@ -31,6 +32,7 @@ enum Cmd {
         size: Option<(u32, u32)>,
         cols: Option<usize>,
         title: Option<String>,
+        labels: Vec<String>,
     },
     Zoom {
         manifest: PathBuf,
@@ -76,6 +78,7 @@ USAGE:
       --smooth <mode>       off | ema:<alpha> | roll:<win>  (raw drawn underneath at 22% alpha)
       -p, --panel <spec>    Repeatable: '[line:|scatter:|hist:][Title=][lo:hi][log:]e1,e2 | [lo:hi][log:]e3'
       --size <WxH>          Canvas pixels (default 1600x960)   --cols <N>   --title <text>
+      --labels <a,b,c>      Optional short run keys for --overlay (otherwise auto-deduced + short hash ID)
 
   runviz zoom <dash.toon> <panel_id> -o <zoom.webp> [--x-range a:b] [--y-range a:b] [--y2-range a:b]
            [--scale lin|log] [--x <expr>] [--smooth <mode>] [--add <expr>] [--add-y2 <expr>] [--size WxH]
@@ -103,7 +106,7 @@ fn parse_args() -> Result<Cmd, String> {
 }
 
 fn parse_render(args: &[String]) -> Result<Cmd, String> {
-    let (mut inputs, mut panels_raw) = (Vec::new(), Vec::new());
+    let (mut inputs, mut panels_raw, mut labels) = (Vec::new(), Vec::new(), Vec::new());
     let (mut config, mut overlay, mut x_expr, mut x_range, mut smooth, mut size, mut cols, mut title) =
         (None, None, None, None, None, None, None, None);
     let mut y_scale = YScale::Linear;
@@ -123,13 +126,21 @@ fn parse_render(args: &[String]) -> Result<Cmd, String> {
             "--size" => { i += 1; size = Some(parse_size(req(args, i, "--size")?)?); }
             "--cols" => { i += 1; cols = Some(req(args, i, "--cols")?.parse().map_err(|_| "bad --cols")?); }
             "--title" => { i += 1; title = Some(req(args, i, "--title")?.into()); }
+            "--labels" => {
+                i += 1;
+                labels = req(args, i, "--labels")?
+                    .split(|c| c == ',' || c == '|')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
             "-h" | "--help" => usage(),
             f if f.starts_with('-') => return Err(format!("unknown flag '{f}'")),
             p => inputs.push(PathBuf::from(p)),
         }
         i += 1;
     }
-    Ok(Cmd::Render { inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title })
+    Ok(Cmd::Render { inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title, labels })
 }
 
 fn parse_zoom(args: &[String]) -> Result<Cmd, String> {
@@ -220,7 +231,7 @@ fn load_tables(paths: &[PathBuf], overlay: bool) -> Result<Vec<Table>, String> {
 fn dispatch(cmd: Cmd) -> Result<(), String> {
     let t0 = Instant::now();
     match cmd {
-        Cmd::Render { inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title } => {
+        Cmd::Render { inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title, labels } => {
             let mut spec = match config {
                 Some(cp) => RenderSpec::load(&cp)?,
                 None => RenderSpec::default(),
@@ -242,7 +253,12 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
                 return Err("render requires at least one run dir or jsonl input".into());
             };
 
-            let tables = load_tables(&run_paths, spec.overlay)?;
+            let mut tables = load_tables(&run_paths, spec.overlay)?;
+            for (i, lbl) in labels.iter().enumerate() {
+                if let Some(t) = tables.get_mut(i) {
+                    t.name = lbl.clone();
+                }
+            }
             if spec.x == "step" && !tables[0].cols.contains_key("step") {
                 spec.x = "_idx".into();
             }

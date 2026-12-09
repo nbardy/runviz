@@ -1,4 +1,6 @@
-# Headless ML Research Visualization Tools (`runviz`)
+# `runviz`
+
+🔥 Blazing fast, headless viz library for agent-driven ML research.
 
 Reduce your context usage for ML research by 100x. Standard logs are full of verbose information, and dense images are a far more efficient way to use context. Typical ML tools are browser-based and require your agents to do unwieldy computer use to render charts and link to accounts.
 
@@ -6,7 +8,8 @@ Instead, you can use lightweight file-backed logging and lean `.toon` token-effi
 
 ![runviz multi-panel ML telemetry dashboard](docs/hero_dashboard.webp)
 
-- **1.1 MB single Rust binary:** `tiny-skia`, `fontdue`, and `serde_json` only (zero Python/venv runtime, no GPU required, ~120 to 500 ms per WebP).
+- **1.1 MB single Rust binary (~35 to 50 ms per 9-panel 1800x1200 lossless WebP):** `tiny-skia`, `fontdue`, and `serde_json` only (zero Python/venv runtime, no GPU required). Direct in-process `libwebp` lossless graph encoding + glyph caching + direct pixel gridlines deliver pixel-perfect text with zero chroma blur.
+- **Readable dense multi-panel typography:** high-contrast monospace labels, 2-pass bidirectional badge de-overlapping, 2-line legend wrapping, automatic common-prefix/suffix stripping, `alias=expr` labels, and automatic compact run keys with deterministic 4-hex IDs + top key banner for `--overlay` comparisons.
 - **Non-blocking file-backed logging:** Python stdlib `runviz.py` and Rust `runviz::Run` (`init`, `log`, `media`, `finish`) run all hardware probing, JSON serialization, optional gzip compression, and batched disk flushes on a dedicated background thread so `run.log()` never blocks training. Automatically stamps `step`, `wall_s`, `dt_s`, and `clock_s`.
 - **Lean `.toon` render configs & manifests:** ~50% fewer tokens than JSON (`.json` also accepted).
 - **Composable research primitives:** `line` (raw-under-smooth + dual Y-axis `y | y2`), `scatter` (`x:y:color`), `hist` (`mean`/`p95` markers), `gallery` strips, vectorized live X/Y equations (`ema`, `roll`, `rate`, `diff`, `cum`, `log`, `+ - * / ^`), `runviz zoom <manifest> <panel_id>`, and compact `<250`-token `runviz summary` digests.
@@ -51,7 +54,7 @@ panels[6]{id,kind,title,y,y2,yrange,y2range,scale}:
 # Render ultra-dense WebP + sidecar dash.toon manifest (auto-follows resume_from lineage)
 runviz render runs/exp2 -c dash.toon -o dash.webp
 
-# Overlay multiple runs on cumulative USD or wall time
+# Overlay multiple runs on cumulative USD or wall time (auto-generates compact run keys + short hash IDs, or pass --labels)
 runviz render runs/a runs/b --overlay -c dash.toon --x "wall_s/3600*8.76" -o usd.webp
 
 # 1-line microscope: zoom, switch to log scale, or add live equations to any panel by ID

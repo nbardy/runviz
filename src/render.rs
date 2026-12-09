@@ -2,29 +2,29 @@
 //! `PanelKind::{Line, Scatter, Hist}` with dual Y-axes (`y` | `y2`), per-series X equations (`y@x`),
 //! raw-under-smooth, `[id]` zoom badges, right-edge value pills, and `gallery` stitching.
 
+use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use fontdue::{Font, FontSettings};
+use fontdue::{Font, FontSettings, Metrics};
 use tiny_skia::{
-    Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapMut, Rect, Stroke, StrokeDash,
-    Transform,
+    Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapMut, Stroke, StrokeDash, Transform,
 };
 
 use crate::data::Table;
 use crate::expr::{apply_ema, apply_roll, eval_expr, parse_expr, RollKind};
 use crate::summary::fmt_num;
 use crate::toon::RenderSpec;
+use crate::webp_fast::save_webp_fast;
 
-const BG: [u8; 4] = [17, 19, 24, 255];
-const PANEL_BG: [u8; 4] = [23, 26, 34, 255];
-const BORDER: [u8; 4] = [44, 50, 66, 255];
-const GRID: [u8; 4] = [34, 39, 52, 255];
-const TEXT_MAIN: [u8; 4] = [230, 234, 244, 255];
-const TEXT_DIM: [u8; 4] = [142, 150, 170, 255];
-const SEAM_COL: [u8; 4] = [255, 209, 102, 185];
+const BG: [u8; 4] = [15, 17, 22, 255];
+const PANEL_BG: [u8; 4] = [21, 24, 32, 255];
+const BORDER: [u8; 4] = [50, 58, 76, 255];
+const GRID: [u8; 4] = [36, 42, 56, 255];
+const TEXT_MAIN: [u8; 4] = [240, 244, 252, 255];
+const TEXT_DIM: [u8; 4] = [190, 198, 218, 255];
+const SEAM_COL: [u8; 4] = [255, 209, 102, 195];
 
 const PALETTE: [[u8; 3]; 8] = [
     [76, 201, 240],  // cyan
@@ -273,25 +273,232 @@ struct PanelBox {
     plot_h: f32,
 }
 
+struct FontCache {
+    font: Option<Font>,
+    glyphs: HashMap<(char, u16), (Metrics, Vec<u8>)>,
+}
+
+impl FontCache {
+    fn load() -> Self {
+        Self { font: load_mono_font(), glyphs: HashMap::with_capacity(256) }
+    }
+
+    fn get(&mut self, ch: char, size: f32) -> Option<&(Metrics, Vec<u8>)> {
+        let f = self.font.as_ref()?;
+        let sk = (size * 10.0).round().clamp(10.0, 2000.0) as u16;
+        Some(self.glyphs.entry((ch, sk)).or_insert_with(|| f.rasterize(ch, size)))
+    }
+
+    fn measure(&mut self, text: &str, size: f32) -> f32 {
+        if self.font.is_none() {
+            return text.len() as f32 * size * 0.6;
+        }
+        let mut w = 0.0_f32;
+        for ch in text.chars() {
+            if let Some((m, _)) = self.get(ch, size) {
+                w += m.advance_width;
+            }
+        }
+        w
+    }
+
+    fn draw(&mut self, pix: &mut PixmapMut<'_>, text: &str, x: f32, y: f32, size: f32, rgba: [u8; 4]) {
+        if self.font.is_none() { return; }
+        let (w, h) = (pix.width() as i32, pix.height() as i32);
+        let data = pix.data_mut();
+        let baseline = y + size * 0.82;
+        let mut pen_x = x;
+        let (sr, sg, sb, sa) = (rgba[0] as u32, rgba[1] as u32, rgba[2] as u32, rgba[3] as u32);
+        for ch in text.chars() {
+            let sk = (size * 10.0).round().clamp(10.0, 2000.0) as u16;
+            let f = self.font.as_ref().unwrap();
+            let (m, bitmap) = self.glyphs.entry((ch, sk)).or_insert_with(|| f.rasterize(ch, size));
+            let (gx, gy) = (
+                (pen_x + m.xmin as f32).round() as i32,
+                (baseline - m.ymin as f32 - m.height as f32).round() as i32,
+            );
+            let (mw, mh) = (m.width, m.height);
+            for row in 0..mh {
+                let py = gy + row as i32;
+                if py < 0 || py >= h { continue; }
+                let row_off = row * mw;
+                let dst_row = (py * w) as usize;
+                for col in 0..mw {
+                    let px = gx + col as i32;
+                    if px < 0 || px >= w { continue; }
+                    let cov = bitmap[row_off + col] as u32;
+                    if cov == 0 { continue; }
+                    let a = (cov * sa + 127) / 255;
+                    let inv = 255 - a;
+                    let idx = (dst_row + px as usize) * 4;
+                    data[idx] = ((sr * a + data[idx] as u32 * inv + 127) / 255) as u8;
+                    data[idx + 1] = ((sg * a + data[idx + 1] as u32 * inv + 127) / 255) as u8;
+                    data[idx + 2] = ((sb * a + data[idx + 2] as u32 * inv + 127) / 255) as u8;
+                    data[idx + 3] = 255;
+                }
+            }
+            pen_x += m.advance_width;
+        }
+    }
+}
+
+fn fnv1a_hash4(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:04x}", (h ^ (h >> 32)) as u16)
+}
+
+fn strip_common_affixes(items: &[String]) -> Vec<String> {
+    if items.len() < 2 {
+        return items.to_vec();
+    }
+    let bytes: Vec<&[u8]> = items.iter().map(|s| s.as_bytes()).collect();
+    let min_len = bytes.iter().map(|b| b.len()).min().unwrap_or(0);
+    let mut pfx = 0usize;
+    while pfx < min_len && bytes.iter().all(|b| b[pfx] == bytes[0][pfx]) {
+        pfx += 1;
+    }
+    // Snap common prefix to a clean delimiter boundary (_, ., /, :, -) if one exists before pfx
+    let snap_pfx = if pfx > 0 && pfx < min_len {
+        let mut p = pfx;
+        while p > 0 && !matches!(bytes[0][p - 1], b'_' | b'.' | b'/' | b':' | b'-') {
+            p -= 1;
+        }
+        p
+    } else {
+        0
+    };
+    let mut sfx = 0usize;
+    while sfx < min_len.saturating_sub(snap_pfx)
+        && bytes.iter().all(|b| b[b.len() - 1 - sfx] == bytes[0][bytes[0].len() - 1 - sfx])
+    {
+        sfx += 1;
+    }
+    let snap_sfx = if sfx > 1 {
+        let mut s = sfx;
+        while s > 0 && !matches!(bytes[0][bytes[0].len() - s], b'_' | b'.' | b'-' | b')') {
+            s -= 1;
+        }
+        s
+    } else {
+        0
+    };
+    let stripped: Vec<String> = items
+        .iter()
+        .map(|s| {
+            let end = s.len().saturating_sub(snap_sfx);
+            if snap_pfx < end { s[snap_pfx..end].to_string() } else { s.clone() }
+        })
+        .collect();
+    if stripped.iter().any(|s| s.trim().is_empty()) {
+        items.to_vec()
+    } else {
+        stripped
+    }
+}
+
+fn build_compact_run_keys(tables: &[Table]) -> Vec<(String, String)> {
+    let raw: Vec<String> = tables.iter().map(|t| t.name.clone()).collect();
+    let diffs = strip_common_affixes(&raw);
+    let mut out = Vec::with_capacity(tables.len());
+    for (i, (orig, diff)) in raw.iter().zip(diffs.iter()).enumerate() {
+        let h4 = fnv1a_hash4(orig);
+        let tok = diff
+            .split(|c: char| matches!(c, '_' | '-' | '/' | ' '))
+            .find(|seg| !seg.is_empty())
+            .unwrap_or(diff.as_str());
+        let key = if orig.len() <= 12 {
+            orig.clone()
+        } else if !tok.is_empty() && tok.len() <= 10 && tok.chars().all(|c| c.is_ascii_alphanumeric()) {
+            tok.to_string()
+        } else {
+            format!("r{i}·{h4}")
+        };
+        out.push((key, h4));
+    }
+    // Guarantee uniqueness even if two runs share the same leading diff token
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (k, _) in &out {
+        *seen.entry(k.clone()).or_insert(0) += 1;
+    }
+    for (i, (k, h4)) in out.iter_mut().enumerate() {
+        if seen.get(k).copied().unwrap_or(0) > 1 {
+            *k = format!("r{i}·{h4}");
+        }
+    }
+    out
+}
+
+fn split_alias_expr(raw: &str) -> (Option<&str>, &str) {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    let (mut depth, mut in_str) = (0i32, false);
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'"' | b'\'' => in_str = !in_str,
+            b'(' | b'[' if !in_str => depth += 1,
+            b')' | b']' if !in_str => depth -= 1,
+            b'=' if !in_str && depth == 0 => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+                if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' {
+                    let alias = s[..i].trim();
+                    let expr = s[i + 1..].trim();
+                    if !alias.is_empty() && !expr.is_empty() {
+                        return (Some(alias), expr);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (None, s)
+}
+
 pub fn render_spec(tables: &[Table], spec: &RenderSpec, out_path: &Path) -> Result<(), String> {
     if tables.is_empty() || spec.panels.is_empty() {
         return Err("nothing to render".into());
     }
-    let font = load_mono_font();
+    let mut fc = FontCache::load();
     let mut pix = Pixmap::new(spec.width, spec.height)
         .ok_or_else(|| format!("invalid canvas {}x{}", spec.width, spec.height))?;
     pix.fill(Color::from_rgba8(BG[0], BG[1], BG[2], BG[3]));
 
     let x_ast = parse_expr(&spec.x)?;
     let x_vecs: Vec<Vec<f64>> = tables.iter().map(|t| eval_expr(&x_ast, t)).collect::<Result<Vec<_>, _>>()?;
+    let run_keys = build_compact_run_keys(tables);
+    let compare = tables.len() > 1;
 
-    let pad = 5.0_f32;
-    let header_h = if spec.title.is_some() { 19.0_f32 } else { 0.0_f32 };
+    let pad = 6.0_f32;
+    let title_h = if spec.title.is_some() { 22.0_f32 } else { 0.0_f32 };
+    let banner_h = if compare { 18.0_f32 } else { 0.0_f32 };
+    let header_h = title_h + banner_h;
+
     if let Some(title) = &spec.title {
-        draw_text(&mut pix.as_mut(), font.as_ref(), title, pad + 2.0, 3.5, 12.0, TEXT_MAIN);
+        fc.draw(&mut pix.as_mut(), title, pad + 2.0, 3.0, 14.0, TEXT_MAIN);
         let hint = format!("x={}  smooth={}", spec.x, spec.smooth.to_str());
-        let tw = measure_text(font.as_ref(), &hint, 10.0);
-        draw_text(&mut pix.as_mut(), font.as_ref(), &hint, (spec.width as f32 - pad - tw - 2.0).max(pad), 5.0, 10.0, TEXT_DIM);
+        let tw = fc.measure(&hint, 11.5);
+        fc.draw(&mut pix.as_mut(), &hint, (spec.width as f32 - pad - tw - 2.0).max(pad), 5.0, 11.5, TEXT_DIM);
+    }
+    if compare {
+        let mut bx = pad + 2.0;
+        let by = title_h + 2.0;
+        for (i, (tbl, (key, h4))) in tables.iter().zip(run_keys.iter()).enumerate() {
+            let col = PALETTE[i % PALETTE.len()];
+            let entry = if tbl.name == *key {
+                format!("{key} [{h4}]")
+            } else {
+                format!("{key} [{h4}]: {}", short_lbl(&tbl.name, 26))
+            };
+            let ew = fc.measure(&entry, 10.5);
+            if bx + 14.0 + ew > spec.width as f32 - pad { break; }
+            fill_rect(&mut pix.as_mut(), bx, by + 3.0, 8.0, 7.0, [col[0], col[1], col[2], 255]);
+            fc.draw(&mut pix.as_mut(), &entry, bx + 11.0, by, 10.5, TEXT_DIM);
+            bx += 22.0 + ew;
+        }
     }
 
     let n = spec.panels.len();
@@ -304,33 +511,34 @@ pub fn render_spec(tables: &[Table], spec: &RenderSpec, out_path: &Path) -> Resu
         _ => 4,
     });
     let rows = n.div_ceil(cols);
-    let gap = 5.0_f32;
-    let pw = ((spec.width as f32 - 2.0 * pad - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(80.0);
-    let ph = ((spec.height as f32 - 2.0 * pad - header_h - gap * (rows.saturating_sub(1) as f32)) / rows as f32).max(60.0);
+    let gap = 6.0_f32;
+    let pw = ((spec.width as f32 - 2.0 * pad - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(100.0);
+    let ph = ((spec.height as f32 - 2.0 * pad - header_h - gap * (rows.saturating_sub(1) as f32)) / rows as f32).max(70.0);
 
     for (pi, panel) in spec.panels.iter().enumerate() {
         let px = pad + (pi % cols) as f32 * (pw + gap);
         let py = pad + header_h + (pi / cols) as f32 * (ph + gap);
         fill_rect(&mut pix.as_mut(), px, py, pw, ph, PANEL_BG);
-        stroke_rect(&mut pix.as_mut(), px, py, pw, ph, BORDER, 1.0);
+        stroke_rect(&mut pix.as_mut(), px, py, pw, ph, BORDER);
 
         let has_y2 = panel.kind == PanelKind::Line && !panel.y2_exprs.is_empty();
-        let right_pad = if has_y2 { 38.0 } else { 4.0 };
+        let left_pad = 48.0_f32;
+        let right_pad = if has_y2 { 48.0 } else { 6.0 };
         let pb = PanelBox {
             px,
             py,
             ph,
-            plot_x: px + 38.0,
-            plot_y: py + 3.0,
-            plot_w: (pw - 38.0 - right_pad).max(24.0),
-            plot_h: (ph - 17.0).max(20.0),
+            plot_x: px + left_pad,
+            plot_y: py + 4.0,
+            plot_w: (pw - left_pad - right_pad).max(32.0),
+            plot_h: (ph - 21.0).max(24.0),
         };
 
         // Thin exhaustive dispatcher over PanelKind
         match panel.kind {
-            PanelKind::Line => render_line_panel(&mut pix.as_mut(), font.as_ref(), tables, &x_vecs, spec, panel, &pb),
-            PanelKind::Scatter => render_scatter_panel(&mut pix.as_mut(), font.as_ref(), tables, &x_vecs, spec, panel, &pb),
-            PanelKind::Hist => render_hist_panel(&mut pix.as_mut(), font.as_ref(), tables, &x_vecs, spec, panel, &pb),
+            PanelKind::Line => render_line_panel(&mut pix.as_mut(), &mut fc, tables, &run_keys, &x_vecs, spec, panel, &pb),
+            PanelKind::Scatter => render_scatter_panel(&mut pix.as_mut(), &mut fc, tables, &run_keys, &x_vecs, spec, panel, &pb),
+            PanelKind::Hist => render_hist_panel(&mut pix.as_mut(), &mut fc, tables, &x_vecs, spec, panel, &pb),
         }
     }
 
@@ -361,8 +569,9 @@ fn eval_series_xy(expr_spec: &str, tbl: &Table, default_x: &[f64]) -> Option<(Ve
 
 fn render_line_panel(
     pix: &mut PixmapMut<'_>,
-    font: Option<&Font>,
+    fc: &mut FontCache,
     tables: &[Table],
+    run_keys: &[(String, String)],
     x_vecs: &[Vec<f64>],
     spec: &RenderSpec,
     panel: &PanelSpec,
@@ -373,33 +582,47 @@ fn render_line_panel(
     let mut series = Vec::new();
     let mut cidx = 0usize;
 
+    // Pre-compact metric labels inside this panel (explicit alias=expr wins, else strip shared prefixes!)
+    let mut all_exprs: Vec<(bool, &str, Option<&str>, String)> = Vec::new();
     for (right_axis, exprs) in [(false, &panel.y_exprs), (true, &panel.y2_exprs)] {
+        for expr_str in exprs {
+            let (alias, clean_expr) = split_alias_expr(expr_str);
+            let base = alias.unwrap_or_else(|| clean_expr.split('@').next().unwrap_or(clean_expr));
+            all_exprs.push((right_axis, clean_expr, alias, base.to_string()));
+        }
+    }
+    let raw_metric_lbls: Vec<String> = all_exprs.iter().map(|(_, _, _, b)| b.clone()).collect();
+    let short_metric_lbls = strip_common_affixes(&raw_metric_lbls);
+
+    for (ei, &(right_axis, clean_expr, alias, _)) in all_exprs.iter().enumerate() {
+        let metric_lbl = alias.unwrap_or(short_metric_lbls[ei].as_str());
+        let total_exprs = all_exprs.len();
         for (ti, tbl) in tables.iter().enumerate() {
-            for expr_str in exprs {
-                let Some((xs, raw)) = eval_series_xy(expr_str, tbl, &x_vecs[ti]) else { continue };
-                let sm = spec.smooth.apply(&raw);
-                let base_lbl = expr_str.split('@').next().unwrap_or(expr_str);
-                let lbl = if compare {
-                    if exprs.len() == 1 && panel.y2_exprs.is_empty() {
-                        tbl.name.clone()
-                    } else {
-                        format!("{}:{base_lbl}", tbl.name)
-                    }
+            let Some((xs, raw)) = eval_series_xy(clean_expr, tbl, &x_vecs[ti]) else { continue };
+            let sm = spec.smooth.apply(&raw);
+            let rkey = &run_keys[ti].0;
+            let lbl = if compare {
+                if total_exprs == 1 {
+                    rkey.clone()
                 } else if right_axis {
-                    format!("{base_lbl}(R)")
+                    format!("{rkey}:{metric_lbl}(R)")
                 } else {
-                    base_lbl.to_string()
-                };
-                series.push(LineSeries {
-                    label: lbl,
-                    color: PALETTE[cidx % PALETTE.len()],
-                    right_axis,
-                    xs,
-                    raw,
-                    smooth: sm,
-                });
-                cidx += 1;
-            }
+                    format!("{rkey}:{metric_lbl}")
+                }
+            } else if right_axis {
+                format!("{metric_lbl}(R)")
+            } else {
+                metric_lbl.to_string()
+            };
+            series.push(LineSeries {
+                label: lbl,
+                color: PALETTE[cidx % PALETTE.len()],
+                right_axis,
+                xs,
+                raw,
+                smooth: sm,
+            });
+            cidx += 1;
         }
     }
 
@@ -456,7 +679,7 @@ fn render_line_panel(
     };
 
     // Gridlines + left/right Y ticks + bottom X ticks
-    draw_axes_grid(pix, font, pb, x_min, x_max, (y1_lo, y1_hi, panel.y_scale), has_y2.then_some((y2_lo, y2_hi, panel.y2_scale)));
+    draw_axes_grid(pix, fc, pb, x_min, x_max, (y1_lo, y1_hi, panel.y_scale), has_y2.then_some((y2_lo, y2_hi, panel.y2_scale)));
 
     // Stitched resume seams
     if !compare {
@@ -491,7 +714,7 @@ fn render_line_panel(
         }
     }
 
-    draw_right_badges(pix, font, pb, badges);
+    draw_right_badges(pix, fc, pb, badges);
     let legend: Vec<(&str, [u8; 3])> = series.iter().map(|s| (s.label.as_str(), s.color)).collect();
     let sc_tag = if has_y2 && panel.y_scale != panel.y2_scale {
         format!(" [{}|{}]", panel.y_scale.to_str(), panel.y2_scale.to_str())
@@ -500,13 +723,14 @@ fn render_line_panel(
     } else {
         String::new()
     };
-    draw_panel_header(pix, font, pb, &panel.id, &format!("{}{sc_tag}", panel.title), &legend);
+    draw_panel_header(pix, fc, pb, &panel.id, &format!("{}{sc_tag}", panel.title), &legend);
 }
 
 fn render_scatter_panel(
     pix: &mut PixmapMut<'_>,
-    font: Option<&Font>,
+    fc: &mut FontCache,
     tables: &[Table],
+    run_keys: &[(String, String)],
     x_vecs: &[Vec<f64>],
     spec: &RenderSpec,
     panel: &PanelSpec,
@@ -548,7 +772,7 @@ fn render_scatter_panel(
                 }
             }
             groups.push(Pts {
-                label: if tables.len() > 1 { tbl.name.clone() } else { expr_str.clone() },
+                label: if tables.len() > 1 { run_keys[ti].0.clone() } else { expr_str.clone() },
                 color: PALETTE[cidx % PALETTE.len()],
                 pts,
             });
@@ -576,7 +800,7 @@ fn render_scatter_panel(
     let (mut c_lo, mut c_hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for g in &groups { for &(_, _, c) in &g.pts { if let Some(v) = c { c_lo = c_lo.min(v); c_hi = c_hi.max(v); } } }
 
-    draw_axes_grid(pix, font, pb, x_min, x_max, (y_lo, y_hi, panel.y_scale), None);
+    draw_axes_grid(pix, fc, pb, x_min, x_max, (y_lo, y_hi, panel.y_scale), None);
 
     for g in &groups {
         for &(x, y, c) in &g.pts {
@@ -594,12 +818,12 @@ fn render_scatter_panel(
     }
 
     let legend: Vec<(&str, [u8; 3])> = groups.iter().map(|g| (g.label.as_str(), g.color)).collect();
-    draw_panel_header(pix, font, pb, &panel.id, &panel.title, &legend);
+    draw_panel_header(pix, fc, pb, &panel.id, &panel.title, &legend);
 }
 
 fn render_hist_panel(
     pix: &mut PixmapMut<'_>,
-    font: Option<&Font>,
+    fc: &mut FontCache,
     tables: &[Table],
     x_vecs: &[Vec<f64>],
     spec: &RenderSpec,
@@ -621,7 +845,7 @@ fn render_hist_panel(
         }
     }
     if vals.is_empty() {
-        draw_panel_header(pix, font, pb, &panel.id, &panel.title, &[]);
+        draw_panel_header(pix, fc, pb, &panel.id, &panel.title, &[]);
         return;
     }
     vals.sort_by(|a, b| a.total_cmp(b));
@@ -634,7 +858,7 @@ fn render_hist_panel(
         counts[b.clamp(0, (n_bins - 1) as isize) as usize] += 1;
     }
     let max_c = (*counts.iter().max().unwrap_or(&1)).max(1) as f64;
-    draw_axes_grid(pix, font, pb, v_min, v_max, (0.0, max_c * 1.08, YScale::Linear), None);
+    draw_axes_grid(pix, fc, pb, v_min, v_max, (0.0, max_c * 1.08, YScale::Linear), None);
 
     let bw = pb.plot_w / n_bins as f32;
     let col = PALETTE[0];
@@ -654,56 +878,55 @@ fn render_hist_panel(
         draw_line(pix, sx, pb.plot_y, sx, pb.plot_y + pb.plot_h, c, 1.3, true);
     }
     let stats = format!("μ={} p95={}", fmt_num(mean), fmt_num(p95));
-    draw_right_badges(pix, font, pb, vec![(pb.plot_y + 14.0, stats, PALETTE[4])]);
-    draw_panel_header(pix, font, pb, &panel.id, &panel.title, &[]);
+    draw_right_badges(pix, fc, pb, vec![(pb.plot_y + 18.0, stats, PALETTE[4])]);
+    draw_panel_header(pix, fc, pb, &panel.id, &panel.title, &[]);
 }
 
 fn draw_axes_grid(
     pix: &mut PixmapMut<'_>,
-    font: Option<&Font>,
+    fc: &mut FontCache,
     pb: &PanelBox,
     x_min: f64,
     x_max: f64,
     y1: (f64, f64, YScale),
     y2: Option<(f64, f64, YScale)>,
 ) {
+    let tick_sz = 11.0_f32;
     for ti in 0..4 {
         let frac = ti as f64 / 3.0;
         let py_line = pb.plot_y + pb.plot_h - (frac as f32) * pb.plot_h;
-        draw_line(pix, pb.plot_x, py_line, pb.plot_x + pb.plot_w, py_line, GRID, 1.0, false);
+        hline_fast(pix, pb.plot_x, pb.plot_x + pb.plot_w, py_line, GRID);
 
         let y1_val = y1.2.inv(y1.0 + frac * (y1.1 - y1.0));
         let s1 = fmt_num(y1_val);
-        let tw = measure_text(font, &s1, 9.5);
-        draw_text(
+        let tw = fc.measure(&s1, tick_sz);
+        fc.draw(
             pix,
-            font,
             &s1,
-            (pb.plot_x - tw - 3.0).max(pb.px + 1.0),
-            (py_line - 4.5).clamp(pb.py + 1.0, pb.py + pb.ph - 12.0),
-            9.5,
+            (pb.plot_x - tw - 4.0).max(pb.px + 2.0),
+            (py_line - 5.5).clamp(pb.py + 2.0, pb.py + pb.ph - 15.0),
+            tick_sz,
             TEXT_DIM,
         );
         if let Some((lo2, hi2, sc2)) = y2 {
             let y2_val = sc2.inv(lo2 + frac * (hi2 - lo2));
             let s2 = fmt_num(y2_val);
-            draw_text(
+            fc.draw(
                 pix,
-                font,
                 &s2,
-                pb.plot_x + pb.plot_w + 3.0,
-                (py_line - 4.5).clamp(pb.py + 1.0, pb.py + pb.ph - 12.0),
-                9.5,
-                [255, 195, 110, 220],
+                pb.plot_x + pb.plot_w + 4.0,
+                (py_line - 5.5).clamp(pb.py + 2.0, pb.py + pb.ph - 15.0),
+                tick_sz,
+                [255, 204, 122, 240],
             );
         }
     }
     for ti in 0..4 {
         let frac = ti as f64 / 3.0;
         let px_line = pb.plot_x + (frac as f32) * pb.plot_w;
-        draw_line(pix, px_line, pb.plot_y, px_line, pb.plot_y + pb.plot_h, GRID, 1.0, false);
+        vline_fast(pix, px_line, pb.plot_y, pb.plot_y + pb.plot_h, GRID);
         let sx = fmt_num(x_min + frac * (x_max - x_min));
-        let tw = measure_text(font, &sx, 9.5);
+        let tw = fc.measure(&sx, tick_sz);
         let tx = if ti == 0 {
             px_line
         } else if ti == 3 {
@@ -711,59 +934,94 @@ fn draw_axes_grid(
         } else {
             (px_line - tw * 0.5).clamp(pb.plot_x, pb.plot_x + pb.plot_w - tw)
         };
-        draw_text(pix, font, &sx, tx, pb.plot_y + pb.plot_h + 2.0, 9.5, TEXT_DIM);
+        fc.draw(pix, &sx, tx, pb.plot_y + pb.plot_h + 3.0, tick_sz, TEXT_DIM);
     }
 }
 
-fn draw_right_badges(pix: &mut PixmapMut<'_>, font: Option<&Font>, pb: &PanelBox, mut badges: Vec<(f32, String, [u8; 3])>) {
+fn draw_right_badges(pix: &mut PixmapMut<'_>, fc: &mut FontCache, pb: &PanelBox, mut badges: Vec<(f32, String, [u8; 3])>) {
+    if badges.is_empty() { return; }
     badges.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut prev_y = -1e9_f32;
-    for (mut by, txt, col) in badges {
-        by = by.clamp(pb.plot_y + 13.0, pb.plot_y + pb.plot_h - 10.0);
-        if by - prev_y < 12.0 {
-            by = (prev_y + 12.0).min(pb.plot_y + pb.plot_h - 10.0);
+    let sz = 11.0_f32;
+    let gap = 14.5_f32;
+    let top_lim = pb.plot_y + 16.0;
+    let bot_lim = pb.plot_y + pb.plot_h - 9.0;
+    let mut ys: Vec<f32> = badges.iter().map(|b| b.0.clamp(top_lim, bot_lim)).collect();
+    // 2-pass bidirectional de-overlapping: push down, then pull up from bottom floor!
+    for i in 1..ys.len() {
+        if ys[i] - ys[i - 1] < gap {
+            ys[i] = ys[i - 1] + gap;
         }
-        prev_y = by;
-        let tw = measure_text(font, &txt, 9.5);
-        let bx = (pb.plot_x + pb.plot_w - tw - 5.0).max(pb.plot_x + 2.0);
-        fill_rect(pix, bx - 2.0, by - 5.5, tw + 5.0, 11.5, [17, 19, 24, 215]);
-        draw_text(pix, font, &txt, bx + 0.5, by - 4.5, 9.5, [col[0], col[1], col[2], 255]);
+    }
+    if let Some(last) = ys.last_mut() {
+        if *last > bot_lim {
+            *last = bot_lim;
+        }
+    }
+    for i in (0..ys.len().saturating_sub(1)).rev() {
+        if ys[i + 1] - ys[i] < gap {
+            ys[i] = (ys[i + 1] - gap).max(top_lim);
+        }
+    }
+    for (by, (_, txt, col)) in ys.into_iter().zip(badges.into_iter()) {
+        let tw = fc.measure(&txt, sz);
+        let bx = (pb.plot_x + pb.plot_w - tw - 6.0).max(pb.plot_x + 2.0);
+        fill_rect(pix, bx - 3.0, by - 6.5, tw + 6.0, 13.5, [15, 17, 22, 225]);
+        fc.draw(pix, &txt, bx, by - 5.5, sz, [col[0], col[1], col[2], 255]);
     }
 }
 
 fn draw_panel_header(
     pix: &mut PixmapMut<'_>,
-    font: Option<&Font>,
+    fc: &mut FontCache,
     pb: &PanelBox,
     id: &str,
     title: &str,
     legend: &[(&str, [u8; 3])],
 ) {
     let hdr = format!("[{id}] {title}");
+    let title_sz = 12.0_f32;
+    let leg_sz = 10.5_f32;
     let show_leg = legend.len() > 1;
-    let tw = measure_text(font, &hdr, 10.0);
-    let mut pill_w = tw + 8.0;
-    let mut pill_h = 13.5_f32;
+    let max_w = (pb.plot_w - 6.0).max(40.0);
+    let tw = fc.measure(&hdr, title_sz);
+
+    // Lay out legend into up to 2 wrapped lines so 7+ series never get clipped!
+    let mut leg_lines: Vec<Vec<(String, [u8; 3], f32)>> = Vec::new();
+    let mut max_line_w = 0.0_f32;
     if show_leg {
-        let mut lw = 6.0_f32;
-        for (lbl, _) in legend {
-            lw += 10.0 + measure_text(font, &short_lbl(lbl, 16), 9.0) + 5.0;
+        let mut cur_line: Vec<(String, [u8; 3], f32)> = Vec::new();
+        let mut cur_w = 0.0_f32;
+        for &(lbl, col) in legend {
+            let s = short_lbl(lbl, 18);
+            let sw = fc.measure(&s, leg_sz);
+            let item_w = 10.0 + sw + 7.0;
+            if !cur_line.is_empty() && cur_w + item_w > max_w - 8.0 {
+                max_line_w = max_line_w.max(cur_w);
+                leg_lines.push(cur_line);
+                cur_line = Vec::new();
+                cur_w = 0.0;
+                if leg_lines.len() >= 2 { break; }
+            }
+            cur_line.push((s, col, sw));
+            cur_w += item_w;
         }
-        pill_w = pill_w.max(lw.min(pb.plot_w - 6.0));
-        pill_h = 24.5;
+        if !cur_line.is_empty() && leg_lines.len() < 2 {
+            max_line_w = max_line_w.max(cur_w);
+            leg_lines.push(cur_line);
+        }
     }
-    fill_rect(pix, pb.plot_x + 2.0, pb.plot_y + 2.0, pill_w.min(pb.plot_w - 4.0), pill_h, [17, 19, 24, 205]);
-    draw_text(pix, font, &hdr, pb.plot_x + 5.0, pb.plot_y + 3.5, 10.0, TEXT_MAIN);
-    if show_leg {
-        let mut lx = pb.plot_x + 5.0;
-        let ly = pb.plot_y + 14.5;
-        for (lbl, col) in legend {
-            let s = short_lbl(lbl, 16);
-            let sw = measure_text(font, &s, 9.0);
-            if lx + 9.0 + sw > pb.plot_x + pb.plot_w - 3.0 { break; }
-            fill_rect(pix, lx, ly + 2.5, 6.0, 5.0, [col[0], col[1], col[2], 255]);
-            draw_text(pix, font, &s, lx + 8.0, ly, 9.0, TEXT_DIM);
-            lx += 13.0 + sw;
+
+    let pill_w = (tw + 10.0).max(max_line_w + 10.0).min(max_w);
+    let pill_h = 16.5 + (leg_lines.len() as f32) * 13.5;
+    fill_rect(pix, pb.plot_x + 2.0, pb.plot_y + 2.0, pill_w, pill_h, [15, 17, 22, 215]);
+    fc.draw(pix, &hdr, pb.plot_x + 6.0, pb.plot_y + 3.5, title_sz, TEXT_MAIN);
+    for (li, row) in leg_lines.iter().enumerate() {
+        let mut lx = pb.plot_x + 6.0;
+        let ly = pb.plot_y + 18.0 + (li as f32) * 13.5;
+        for (s, col, sw) in row {
+            fill_rect(pix, lx, ly + 2.5, 7.0, 6.0, [col[0], col[1], col[2], 255]);
+            fc.draw(pix, s, lx + 9.5, ly, leg_sz, TEXT_DIM);
+            lx += 16.5 + *sw;
         }
     }
 }
@@ -776,13 +1034,13 @@ pub fn render_gallery(
     out_path: &Path,
 ) -> Result<(), String> {
     if inputs.is_empty() { return Err("gallery requires at least one image".into()); }
-    let font = load_mono_font();
+    let mut fc = FontCache::load();
     let imgs: Vec<Pixmap> = inputs.iter().map(|p| load_pixmap(p)).collect::<Result<Vec<_>, _>>()?;
     let tw = tile_w_opt.unwrap_or_else(|| imgs[0].width().min(800));
     let th = ((imgs[0].height() as f32 * (tw as f32 / imgs[0].width().max(1) as f32)).round() as u32).max(64);
     let cols = cols_opt.unwrap_or(inputs.len().min(4));
     let rows = inputs.len().div_ceil(cols);
-    let (hdr, gap, pad) = (19u32, 5u32, 5u32);
+    let (hdr, gap, pad) = (22u32, 6u32, 6u32);
     let cw = pad * 2 + cols as u32 * tw + (cols.saturating_sub(1) as u32) * gap;
     let ch = pad * 2 + rows as u32 * (th + hdr) + (rows.saturating_sub(1) as u32) * gap;
     let mut out = Pixmap::new(cw, ch).ok_or_else(|| format!("invalid gallery size {cw}x{ch}"))?;
@@ -795,14 +1053,14 @@ pub fn render_gallery(
         let lbl = labels.get(idx).cloned().unwrap_or_else(|| {
             inputs[idx].file_stem().and_then(|s| s.to_str()).unwrap_or("img").to_string()
         });
-        draw_text(&mut out.as_mut(), font.as_ref(), &lbl, ox as f32 + 5.0, oy as f32 + 3.5, 11.0, TEXT_MAIN);
+        fc.draw(&mut out.as_mut(), &lbl, ox as f32 + 6.0, oy as f32 + 4.0, 12.5, TEXT_MAIN);
         let sc = (tw as f32 / img.width().max(1) as f32).min(th as f32 / img.height().max(1) as f32);
         let dx = ox as f32 + (tw as f32 - img.width() as f32 * sc) * 0.5;
         let dy = (oy + hdr) as f32 + (th as f32 - img.height() as f32 * sc) * 0.5;
         let mut paint = tiny_skia::PixmapPaint::default();
         paint.quality = tiny_skia::FilterQuality::Bilinear;
         out.draw_pixmap(0, 0, img.as_ref(), &paint, Transform::from_scale(sc, sc).post_translate(dx, dy), None);
-        stroke_rect(&mut out.as_mut(), ox as f32, oy as f32, tw as f32, (th + hdr) as f32, BORDER, 1.0);
+        stroke_rect(&mut out.as_mut(), ox as f32, oy as f32, tw as f32, (th + hdr) as f32, BORDER);
     }
     save_pixmap(&out, out_path)
 }
@@ -873,23 +1131,54 @@ fn last_valid_in_range(xs: &[f64], ys: &[f64], x_min: f64, x_max: f64, map_y: &d
 }
 
 fn fill_rect(pix: &mut PixmapMut<'_>, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4]) {
-    let Some(rect) = Rect::from_xywh(x, y, w, h) else { return };
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
-    pix.fill_rect(rect, &paint, Transform::identity(), None);
+    let (pw, ph) = (pix.width() as i32, pix.height() as i32);
+    let x0 = (x.floor() as i32).clamp(0, pw);
+    let y0 = (y.floor() as i32).clamp(0, ph);
+    let x1 = ((x + w).ceil() as i32).clamp(0, pw);
+    let y1 = ((y + h).ceil() as i32).clamp(0, ph);
+    if x0 >= x1 || y0 >= y1 { return; }
+    let data = pix.data_mut();
+    let a = rgba[3] as u32;
+    if a == 255 {
+        for py in y0..y1 {
+            let row = (py * pw) as usize;
+            for px in x0..x1 {
+                let idx = (row + px as usize) * 4;
+                data[idx] = rgba[0];
+                data[idx + 1] = rgba[1];
+                data[idx + 2] = rgba[2];
+                data[idx + 3] = 255;
+            }
+        }
+    } else if a > 0 {
+        let inv = 255 - a;
+        let (sr, sg, sb) = (rgba[0] as u32 * a, rgba[1] as u32 * a, rgba[2] as u32 * a);
+        for py in y0..y1 {
+            let row = (py * pw) as usize;
+            for px in x0..x1 {
+                let idx = (row + px as usize) * 4;
+                data[idx] = ((sr + data[idx] as u32 * inv + 127) / 255) as u8;
+                data[idx + 1] = ((sg + data[idx + 1] as u32 * inv + 127) / 255) as u8;
+                data[idx + 2] = ((sb + data[idx + 2] as u32 * inv + 127) / 255) as u8;
+                data[idx + 3] = 255;
+            }
+        }
+    }
 }
 
-fn stroke_rect(pix: &mut PixmapMut<'_>, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4], width: f32) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + 0.5, y + 0.5);
-    pb.line_to(x + w - 0.5, y + 0.5);
-    pb.line_to(x + w - 0.5, y + h - 0.5);
-    pb.line_to(x + 0.5, y + h - 0.5);
-    pb.close();
-    let Some(path) = pb.finish() else { return };
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
-    pix.stroke_path(&path, &paint, &Stroke { width, ..Stroke::default() }, Transform::identity(), None);
+fn hline_fast(pix: &mut PixmapMut<'_>, x0: f32, x1: f32, y: f32, rgba: [u8; 4]) {
+    fill_rect(pix, x0, y.round(), (x1 - x0).max(1.0), 1.0, rgba);
+}
+
+fn vline_fast(pix: &mut PixmapMut<'_>, x: f32, y0: f32, y1: f32, rgba: [u8; 4]) {
+    fill_rect(pix, x.round(), y0, 1.0, (y1 - y0).max(1.0), rgba);
+}
+
+fn stroke_rect(pix: &mut PixmapMut<'_>, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4]) {
+    hline_fast(pix, x, x + w, y, rgba);
+    hline_fast(pix, x, x + w, y + h - 1.0, rgba);
+    vline_fast(pix, x, y, y + h, rgba);
+    vline_fast(pix, x + w - 1.0, y, y + h, rgba);
 }
 
 fn draw_line(pix: &mut PixmapMut<'_>, x0: f32, y0: f32, x1: f32, y1: f32, rgba: [u8; 4], width: f32, dashed: bool) {
@@ -935,42 +1224,6 @@ fn load_mono_font() -> Option<Font> {
     None
 }
 
-fn measure_text(font: Option<&Font>, text: &str, size: f32) -> f32 {
-    font.map(|f| text.chars().map(|ch| f.metrics(ch, size).advance_width).sum())
-        .unwrap_or_else(|| text.len() as f32 * size * 0.6)
-}
-
-fn draw_text(pix: &mut PixmapMut<'_>, font: Option<&Font>, text: &str, x: f32, y: f32, size: f32, rgba: [u8; 4]) {
-    let Some(f) = font else { return };
-    let (w, h) = (pix.width() as i32, pix.height() as i32);
-    let data = pix.data_mut();
-    let baseline = y + size * 0.82;
-    let mut pen_x = x;
-    let (ca, sr, sg, sb) = (rgba[3] as f32 / 255.0, rgba[0] as f32, rgba[1] as f32, rgba[2] as f32);
-    for ch in text.chars() {
-        let (m, bitmap) = f.rasterize(ch, size);
-        let (gx, gy) = ((pen_x + m.xmin as f32).round() as i32, (baseline - m.ymin as f32 - m.height as f32).round() as i32);
-        for row in 0..m.height {
-            let py = gy + row as i32;
-            if py < 0 || py >= h { continue; }
-            for col in 0..m.width {
-                let px = gx + col as i32;
-                if px < 0 || px >= w { continue; }
-                let cov = bitmap[row * m.width + col];
-                if cov == 0 { continue; }
-                let a = (cov as f32 / 255.0) * ca;
-                let inv = 1.0 - a;
-                let idx = ((py * w + px) as usize) * 4;
-                data[idx] = (sr * a + data[idx] as f32 * inv).clamp(0.0, 255.0) as u8;
-                data[idx + 1] = (sg * a + data[idx + 1] as f32 * inv).clamp(0.0, 255.0) as u8;
-                data[idx + 2] = (sb * a + data[idx + 2] as f32 * inv).clamp(0.0, 255.0) as u8;
-                data[idx + 3] = (255.0 * a + data[idx + 3] as f32 * inv).clamp(0.0, 255.0) as u8;
-            }
-        }
-        pen_x += m.advance_width;
-    }
-}
-
 fn save_pixmap(pix: &Pixmap, out_path: &Path) -> Result<(), String> {
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -981,23 +1234,7 @@ fn save_pixmap(pix: &Pixmap, out_path: &Path) -> Result<(), String> {
     if !is_webp {
         return pix.save_png(out_path).map_err(|e| format!("write PNG {}: {e}", out_path.display()));
     }
-    let png_bytes = pix.encode_png().map_err(|e| format!("encode PNG buffer: {e}"))?;
-    let mut child = Command::new("cwebp")
-        .args(["-quiet", "-q", "95", "-o"])
-        .arg(out_path)
-        .args(["--", "-"])
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to run cwebp (install libwebp or use .png): {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&png_bytes).map_err(|e| format!("pipe to cwebp: {e}"))?;
-    }
-    let out = child.wait_with_output().map_err(|e| format!("cwebp wait: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("cwebp failed: {}", String::from_utf8_lossy(&out.stderr)));
-    }
-    Ok(())
+    save_webp_fast(pix.data(), pix.width(), pix.height(), out_path)
 }
 
 fn load_pixmap(path: &Path) -> Result<Pixmap, String> {
