@@ -1,0 +1,13 @@
+title: KnotAR v3_base_relu2_k12 — Ep 0 to 3.4+ (Resume @ 10,314)
+size: 1600x960
+x: epoch
+smooth: ema:0.85
+panels[8]{id,kind,title,y,y2,yrange,y2range,scale}:
+  bpk,line,Bits/Knot & EMA Loss,bpk,loss_ema,5:15,0.6:1.6,lin
+  parts,line,NLL Parts,"loss_xy,loss_h,loss_ctrl",,,,lin
+  sharp,line,Sharpness (MAE vs @2%),xy_mae_bins,"xy_acc_tol2*100,h_acc_tol2*100",0:40,0:100,lin
+  orbit,line,Hyperball Orbit & Grad,ema_gain,gnorm,-0.08:0.12,0:1.0,lin
+  loops,line,Loop Cos & Ratio,loop_grad_cos,loop_grad_ratio,0:0.9,0:40,lin
+  resid,line,Resid RMS & Rank,"resid_rms_pre,resid_rms_mid,resid_rms_out",hidden_cos_tok,,0:1,lin
+  slope,line,Learning Slope (dbpk/ep),"rate(ema(bpk,0.9),epoch)",,,,symlog
+  logit,hist,Logit Max Dist,logit_max_abs,,,,lin

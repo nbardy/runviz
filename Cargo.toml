@@ -1,0 +1,24 @@
+[package]
+name = "hwb"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal headless agent telemetry (Rust CLI + logger + TOON render specs + ultra-dense WebP charts)."
+
+[lib]
+name = "hwb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hwb"
+path = "src/main.rs"
+
+[dependencies]
+tiny-skia = "0.12.0"
+fontdue = "0.9.5"
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

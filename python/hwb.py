@@ -1,0 +1,132 @@
+"""Minimal zero-dependency drop-in logger for `hwb` (Headless W&B for Agents).
+
+Usage:
+    import hwb
+    run = hwb.init("runs/exp1", config={"lr": 0.02}, resume_from="runs/exp0")
+    run.log({"loss": 0.81, "bpk": 7.82}, step=step)
+    run.media("sheet", "contact_sheet.webp", step=step)
+    run.finish()
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import platform
+import socket
+import subprocess
+import time
+from typing import Any
+
+
+def _cmd_out(cmd: list[str], timeout: float = 2.0) -> str:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _probe_hardware() -> dict[str, Any]:
+    hw: dict[str, Any] = {
+        "host": socket.gethostname(),
+        "os": platform.system(),
+        "arch": platform.machine(),
+        "cpu_cores": os.cpu_count() or 0,
+    }
+    # Prefer nvidia-smi (fast, zero-import), fallback to torch.cuda, then macOS Metal/sysctl.
+    smi = _cmd_out(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"])
+    if smi:
+        gpus = []
+        for ln in smi.splitlines():
+            parts = [p.strip() for p in ln.split(",")]
+            if len(parts) >= 2:
+                gpus.append({"name": parts[0], "vram_mib": int(float(parts[1])), "driver": parts[2] if len(parts) > 2 else ""})
+        if gpus:
+            hw["gpu_count"] = len(gpus)
+            hw["gpu"] = gpus[0]["name"]
+            hw["gpu_vram_gib"] = round(gpus[0]["vram_mib"] / 1024.0, 1)
+            hw["gpus"] = gpus
+            return hw
+    if platform.system() == "Darwin":
+        chip = _cmd_out(["sysctl", "-n", "machdep.cpu.brand_string"])
+        mem_b = _cmd_out(["sysctl", "-n", "hw.memsize"])
+        if chip:
+            hw["gpu"] = chip
+        if mem_b.isdigit():
+            hw["ram_gib"] = round(int(mem_b) / (1024.0**3), 1)
+    return hw
+
+
+def _probe_git() -> dict[str, Any]:
+    sha = _cmd_out(["git", "rev-parse", "--short", "HEAD"])
+    if not sha:
+        return {}
+    dirty = bool(_cmd_out(["git", "status", "--porcelain"]))
+    return {"sha": sha, "dirty": dirty}
+
+
+class Run:
+    def __init__(self, dir: str | Path, config: dict[str, Any] | None = None, *, resume_from: str | Path | None = None):
+        self.dir = Path(dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.t0 = time.monotonic()
+        self.t_prev = self.t0
+        self.step = 0
+        self._log_path = self.dir / "log.jsonl"
+        self._fh = self._log_path.open("a", encoding="utf-8")
+
+        meta: dict[str, Any] = {
+            "started_clock_s": round(time.time(), 3),
+            "config": config or {},
+            "hardware": _probe_hardware(),
+        }
+        git_info = _probe_git()
+        if git_info:
+            meta["git"] = git_info
+        if resume_from is not None:
+            meta["resume_from"] = str(resume_from)
+        (self.dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    def log(self, metrics: dict[str, Any], *, step: int | None = None) -> None:
+        now = time.monotonic()
+        self.step = self.step + 1 if step is None else int(step)
+        rec = {
+            "step": self.step,
+            "wall_s": round(now - self.t0, 4),
+            "dt_s": round(now - self.t_prev, 4),
+            "clock_s": round(time.time(), 3),
+            **metrics,
+        }
+        self.t_prev = now
+        self._fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        self._fh.flush()
+
+    def media(self, name: str, path: str | Path, *, step: int | None = None, caption: str = "") -> None:
+        rec: dict[str, Any] = {
+            "_media": name,
+            "path": str(path),
+            "step": self.step if step is None else int(step),
+            "wall_s": round(time.monotonic() - self.t0, 4),
+            "clock_s": round(time.time(), 3),
+        }
+        if caption:
+            rec["caption"] = caption
+        self._fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        self._fh.flush()
+
+    def finish(self) -> None:
+        if not self._fh.closed:
+            self._fh.flush()
+            self._fh.close()
+
+    def __enter__(self) -> "Run":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.finish()
+
+
+def init(dir: str | Path, config: dict[str, Any] | None = None, *, resume_from: str | Path | None = None) -> Run:
+    return Run(dir, config=config, resume_from=resume_from)
