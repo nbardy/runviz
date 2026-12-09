@@ -1,15 +1,15 @@
 [package]
-name = "hwb"
+name = "runviz"
 version = "0.1.0"
 edition = "2021"
 description = "Minimal headless agent telemetry (Rust CLI + logger + TOON render specs + ultra-dense WebP charts)."
 
 [lib]
-name = "hwb"
+name = "runviz"
 path = "src/lib.rs"
 
 [[bin]]
-name = "hwb"
+name = "runviz"
 path = "src/main.rs"
 
 [dependencies]

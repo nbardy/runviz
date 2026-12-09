@@ -1,4 +1,4 @@
-//! Minimal Rust logger library for `hwb` (`Run::init`, `run.log`, `run.media`, `run.finish`).
+//! Minimal Rust logger library for `runviz` (`Run::init`, `run.log`, `run.media`, `run.finish`).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;

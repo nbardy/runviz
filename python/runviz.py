@@ -1,8 +1,8 @@
-"""Minimal zero-dependency file-backed telemetry logger for `hwb` (Headless ML Research Visualization Tools).
+"""Minimal zero-dependency file-backed telemetry logger for `runviz` (Headless ML Research Visualization Tools).
 
 Usage:
-    import hwb
-    run = hwb.init("runs/exp1", config={"lr": 0.02}, resume_from="runs/exp0")
+    import runviz
+    run = runviz.init("runs/exp1", config={"lr": 0.02}, resume_from="runs/exp0")
     run.log({"loss": 0.81, "bpk": 7.82}, step=step)
     run.media("sheet", "contact_sheet.webp", step=step)
     run.finish()

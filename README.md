@@ -1,27 +1,27 @@
-# `hwb` — Headless ML Research Visualization Tools
+# `runviz` — Headless ML Research Visualization Tools
 
 **Reduce your context usage for ML research by 100×.** Standard training logs are full of verbose noise — dense images are a far more efficient way for multimodal agents to read runs. Typical ML dashboards are browser-based and force agents into slow, unwieldy computer use and account logins.
 
-Instead, `hwb` gives you lightweight file-backed logging and lean `.toon` token-efficient configs to render ultra-dense WebP visualizations directly for your agents to read.
+Instead, `runviz` gives you lightweight file-backed logging and lean `.toon` token-efficient configs to render ultra-dense WebP visualizations directly for your agents to read.
 
 - **1.1 MB single Rust binary** (`tiny-skia`, `fontdue`, `serde_json` — zero Python/venv runtime, no GPU needed, ~120–500 ms per chart)
-- **Zero-daemon file-backed logging** (Python stdlib `hwb.py` + Rust `hwb::Run`): `init`, `log`, `media`, `finish` — auto-captures GPU/hardware, git SHA, `wall_s`, `dt_s`, and `clock_s`
+- **Zero-daemon file-backed logging** (Python stdlib `runviz.py` + Rust `runviz::Run`): `init`, `log`, `media`, `finish` — auto-captures GPU/hardware, git SHA, `wall_s`, `dt_s`, and `clock_s`
 - **Lean `.toon` render configs & manifests:** ~50% fewer tokens than JSON (JSON also accepted)
-- **Built for ML research:** `line` (raw-under-smooth + dual Y-axis `y | y2`), `scatter` (`x:y:color`), `hist` (with `μ`/`p95` markers), `gallery` strips, vectorized live X/Y equations (`ema`, `roll`, `rate`, `diff`, `cum`, `log`, `+ - * / ^`), `hwb zoom <manifest> <panel_id>`, and compact `<250`-token `hwb summary` digests
+- **Built for ML research:** `line` (raw-under-smooth + dual Y-axis `y | y2`), `scatter` (`x:y:color`), `hist` (with `μ`/`p95` markers), `gallery` strips, vectorized live X/Y equations (`ema`, `roll`, `rate`, `diff`, `cum`, `log`, `+ - * / ^`), `runviz zoom <manifest> <panel_id>`, and compact `<250`-token `runviz summary` digests
 
 ## Install
 
 ```bash
 cargo build --release
-ln -sf "$(pwd)/target/release/hwb" ~/.local/bin/hwb
+ln -sf "$(pwd)/target/release/runviz" ~/.local/bin/runviz
 ```
 
 ## 1. File-Backed Logging (Python stdlib or Rust)
 
 ```python
-import hwb
+import runviz
 
-run = hwb.init("runs/exp2", config={"lr": 0.02}, resume_from="runs/exp1")
+run = runviz.init("runs/exp2", config={"lr": 0.02}, resume_from="runs/exp1")
 run.log({"loss": 0.81, "bpk": 7.82}, step=step)   # auto-stamps wall_s, dt_s, clock_s + GPU in meta.json
 run.media("sheet", "contact_sheet.webp", step=step)
 run.finish()
@@ -47,18 +47,18 @@ panels[6]{id,kind,title,y,y2,yrange,y2range,scale}:
 
 ```bash
 # Render ultra-dense WebP + sidecar dash.toon manifest (auto-follows resume_from lineage!)
-hwb render runs/exp2 -c dash.toon -o dash.webp
+runviz render runs/exp2 -c dash.toon -o dash.webp
 
 # Overlay multiple runs on cumulative USD or wall time
-hwb render runs/a runs/b --overlay -c dash.toon --x "wall_s/3600*8.76" -o usd.webp
+runviz render runs/a runs/b --overlay -c dash.toon --x "wall_s/3600*8.76" -o usd.webp
 
 # 1-line microscope: zoom, switch to log scale, or add live equations to any panel by ID
-hwb zoom dash.toon sharp --x-range 2.0:3.0 --smooth off -o sharp_zoom.webp
-hwb zoom dash.toon grad --scale log --add "gnorm_core" --x wall_s -o grad_zoom.webp
+runviz zoom dash.toon sharp --x-range 2.0:3.0 --smooth off -o sharp_zoom.webp
+runviz zoom dash.toon grad --scale log --add "gnorm_core" --x wall_s -o grad_zoom.webp
 
 # Compact <250-token numeric digest + slopes + anomaly flags
-hwb summary runs/exp2 --x epoch --metrics bpk,loss,logit_max_abs
+runviz summary runs/exp2 --x epoch --metrics bpk,loss,logit_max_abs
 
 # Side-by-side visual progression strip across checkpoints
-hwb gallery runs/exp2 --media sheet -o progression.webp
+runviz gallery runs/exp2 --media sheet -o progression.webp
 ```

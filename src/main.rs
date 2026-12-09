@@ -1,4 +1,4 @@
-//! `hwb` — Headless ML Research Visualization Tools: `render`, `zoom`, `summary`, `gallery`.
+//! `runviz` — Headless ML Research Visualization Tools: `render`, `zoom`, `summary`, `gallery`.
 
 mod data;
 mod expr;
@@ -65,10 +65,10 @@ enum Cmd {
 fn usage() -> ! {
     eprintln!(
         "\
-hwb — minimal headless agent telemetry (Rust)
+runviz — minimal headless agent telemetry (Rust)
 
 USAGE:
-  hwb render <run_or_jsonl>... [-c spec.toon|json] -o <out.webp|png> [OPTIONS]
+  runviz render <run_or_jsonl>... [-c spec.toon|json] -o <out.webp|png> [OPTIONS]
       --overlay             Overlay inputs as separate runs (default: stitch + auto-follow resume_from)
       --x <expr>            X-axis column or equation (step, epoch, wall_s, dt_s, clock_s, 'wall_s/3600*8.76')
       --x-range <min:max>   Zoom X window
@@ -77,11 +77,11 @@ USAGE:
       -p, --panel <spec>    Repeatable: '[line:|scatter:|hist:][Title=][lo:hi][log:]e1,e2 | [lo:hi][log:]e3'
       --size <WxH>          Canvas pixels (default 1600x960)   --cols <N>   --title <text>
 
-  hwb zoom <dash.toon> <panel_id> -o <zoom.webp> [--x-range a:b] [--y-range a:b] [--y2-range a:b]
+  runviz zoom <dash.toon> <panel_id> -o <zoom.webp> [--x-range a:b] [--y-range a:b] [--y2-range a:b]
            [--scale lin|log] [--x <expr>] [--smooth <mode>] [--add <expr>] [--add-y2 <expr>] [--size WxH]
 
-  hwb summary <run_or_jsonl>... [--x <expr>] [--metrics m1,m2] [--json]
-  hwb gallery <img_or_run>... [--media <name>] [--labels 'Ep 1|Ep 2'] -o <strip.webp>"
+  runviz summary <run_or_jsonl>... [--x <expr>] [--metrics m1,m2] [--json]
+  runviz gallery <img_or_run>... [--media <name>] [--labels 'Ep 1|Ep 2'] -o <strip.webp>"
     );
     process::exit(2);
 }
@@ -262,7 +262,7 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
             fs::write(&manifest_path, spec.to_toon()).map_err(|e| format!("write manifest: {e}"))?;
             let kb = fs::metadata(&out).map(|m| m.len() as f64 / 1024.0).unwrap_or(0.0);
             eprintln!(
-                "[hwb] rendered {} panels ({} rows) -> {} ({:.1} KiB, manifest {}) in {:.1}ms",
+                "[runviz] rendered {} panels ({} rows) -> {} ({:.1} KiB, manifest {}) in {:.1}ms",
                 spec.panels.len(),
                 tables.iter().map(|t| t.len).sum::<usize>(),
                 out.display(),
@@ -307,7 +307,7 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
             let tables = load_tables(&run_paths, spec.overlay)?;
             render_spec(&tables, &spec, &out)?;
             let kb = fs::metadata(&out).map(|m| m.len() as f64 / 1024.0).unwrap_or(0.0);
-            eprintln!("[hwb] zoomed [{}] -> {} ({:.1} KiB) in {:.1}ms", panel_id, out.display(), kb, t0.elapsed().as_secs_f64() * 1000.0);
+            eprintln!("[runviz] zoomed [{}] -> {} ({:.1} KiB) in {:.1}ms", panel_id, out.display(), kb, t0.elapsed().as_secs_f64() * 1000.0);
             Ok(())
         }
         Cmd::Summary { inputs, x_expr, metrics, json } => {
@@ -332,7 +332,7 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
             };
             render_gallery(&img_paths, &img_labels, cols, tile_w, &out)?;
             let kb = fs::metadata(&out).map(|m| m.len() as f64 / 1024.0).unwrap_or(0.0);
-            eprintln!("[hwb] gallery ({} imgs) -> {} ({:.1} KiB) in {:.1}ms", img_paths.len(), out.display(), kb, t0.elapsed().as_secs_f64() * 1000.0);
+            eprintln!("[runviz] gallery ({} imgs) -> {} ({:.1} KiB) in {:.1}ms", img_paths.len(), out.display(), kb, t0.elapsed().as_secs_f64() * 1000.0);
             Ok(())
         }
     }
@@ -340,7 +340,7 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
 
 fn main() {
     if let Err(err) = parse_args().and_then(dispatch) {
-        eprintln!("hwb error: {err}");
+        eprintln!("runviz error: {err}");
         process::exit(1);
     }
 }

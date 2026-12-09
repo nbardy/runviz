@@ -100,7 +100,7 @@ pub fn run_summary(
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         println!(
-            "hwb summary | {} | rows={} | {}={}..{}{}",
+            "runviz summary | {} | rows={} | {}={}..{}{}",
             table.name,
             table.len,
             x_expr,
