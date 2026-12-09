@@ -1,13 +1,15 @@
-# `runviz` — Headless ML Research Visualization Tools
+# Headless ML Research Visualization Tools (`runviz`)
 
-**Reduce your context usage for ML research by 100×.** Standard training logs are full of verbose noise — dense images are a far more efficient way for multimodal agents to read runs. Typical ML dashboards are browser-based and force agents into slow, unwieldy computer use and account logins.
+Reduce your context usage for ML research by 100x. Standard logs are full of verbose information, and dense images are a far more efficient way to use context. Typical ML tools are browser-based and require your agents to do unwieldy computer use to render charts and link to accounts.
 
-Instead, `runviz` gives you lightweight file-backed logging and lean `.toon` token-efficient configs to render ultra-dense WebP visualizations directly for your agents to read.
+Instead, you can use lightweight file-backed logging and lean `.toon` token-efficient configs to render visualizations directly for your agents to read.
 
-- **1.1 MB single Rust binary** (`tiny-skia`, `fontdue`, `serde_json` — zero Python/venv runtime, no GPU needed, ~120–500 ms per chart)
-- **Zero-daemon file-backed logging** (Python stdlib `runviz.py` + Rust `runviz::Run`): `init`, `log`, `media`, `finish` — auto-captures GPU/hardware, git SHA, `wall_s`, `dt_s`, and `clock_s`
-- **Lean `.toon` render configs & manifests:** ~50% fewer tokens than JSON (JSON also accepted)
-- **Built for ML research:** `line` (raw-under-smooth + dual Y-axis `y | y2`), `scatter` (`x:y:color`), `hist` (with `μ`/`p95` markers), `gallery` strips, vectorized live X/Y equations (`ema`, `roll`, `rate`, `diff`, `cum`, `log`, `+ - * / ^`), `runviz zoom <manifest> <panel_id>`, and compact `<250`-token `runviz summary` digests
+![runviz multi-panel ML telemetry dashboard](docs/hero_dashboard.webp)
+
+- **1.1 MB single Rust binary:** `tiny-skia`, `fontdue`, and `serde_json` only (zero Python/venv runtime, no GPU required, ~120 to 500 ms per WebP).
+- **Non-blocking file-backed logging:** Python stdlib `runviz.py` and Rust `runviz::Run` (`init`, `log`, `media`, `finish`) run all hardware probing, JSON serialization, optional gzip compression, and batched disk flushes on a dedicated background thread so `run.log()` never blocks training. Automatically stamps `step`, `wall_s`, `dt_s`, and `clock_s`.
+- **Lean `.toon` render configs & manifests:** ~50% fewer tokens than JSON (`.json` also accepted).
+- **Composable research primitives:** `line` (raw-under-smooth + dual Y-axis `y | y2`), `scatter` (`x:y:color`), `hist` (`mean`/`p95` markers), `gallery` strips, vectorized live X/Y equations (`ema`, `roll`, `rate`, `diff`, `cum`, `log`, `+ - * / ^`), `runviz zoom <manifest> <panel_id>`, and compact `<250`-token `runviz summary` digests.
 
 ## Install
 
@@ -16,13 +18,13 @@ cargo build --release
 ln -sf "$(pwd)/target/release/runviz" ~/.local/bin/runviz
 ```
 
-## 1. File-Backed Logging (Python stdlib or Rust)
+## 1. Non-Blocking File-Backed Logging (Python stdlib or Rust)
 
 ```python
 import runviz
 
-run = runviz.init("runs/exp2", config={"lr": 0.02}, resume_from="runs/exp1")
-run.log({"loss": 0.81, "bpk": 7.82}, step=step)   # auto-stamps wall_s, dt_s, clock_s + GPU in meta.json
+run = runviz.init("runs/exp2", config={"lr": 0.02}, resume_from="runs/exp1", compress=False)
+run.log({"loss": 0.81, "bpk": 7.82}, step=step)   # queued off main thread; auto-stamps wall_s, dt_s, clock_s
 run.media("sheet", "contact_sheet.webp", step=step)
 run.finish()
 ```
@@ -46,7 +48,7 @@ panels[6]{id,kind,title,y,y2,yrange,y2range,scale}:
 ## 3. CLI (`render`, `zoom`, `summary`, `gallery`)
 
 ```bash
-# Render ultra-dense WebP + sidecar dash.toon manifest (auto-follows resume_from lineage!)
+# Render ultra-dense WebP + sidecar dash.toon manifest (auto-follows resume_from lineage)
 runviz render runs/exp2 -c dash.toon -o dash.webp
 
 # Overlay multiple runs on cumulative USD or wall time

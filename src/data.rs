@@ -57,11 +57,11 @@ impl Table {
                     }
                 }
             }
-            let log_file = ["log.jsonl", "train.jsonl", "metrics.jsonl"]
+            let log_file = ["log.jsonl", "log.jsonl.gz", "train.jsonl", "metrics.jsonl"]
                 .iter()
                 .map(|f| path.join(f))
                 .find(|p| p.is_file())
-                .ok_or_else(|| format!("no log.jsonl or train.jsonl found in {}", path.display()))?;
+                .ok_or_else(|| format!("no log.jsonl(.gz) or train.jsonl found in {}", path.display()))?;
             let mut cur = Self::load_file(&log_file)?;
             if let Some(dn) = path.file_name().and_then(|s| s.to_str()) {
                 cur.name = dn.to_string();
@@ -74,8 +74,20 @@ impl Table {
     }
 
     pub fn load_file(path: &Path) -> Result<Self, String> {
-        let text = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let is_gz = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gz"));
+        let text = if is_gz {
+            let out = std::process::Command::new("gzip")
+                .args(["-dc"])
+                .arg(path)
+                .output()
+                .map_err(|e| format!("failed to run gzip -dc on {}: {e}", path.display()))?;
+            if !out.status.success() {
+                return Err(format!("gzip -dc failed on {}: {}", path.display(), String::from_utf8_lossy(&out.stderr)));
+            }
+            String::from_utf8(out.stdout).map_err(|e| format!("invalid utf-8 in {}: {e}", path.display()))?
+        } else {
+            fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?
+        };
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let name = base_dir
             .file_name()

@@ -1,6 +1,8 @@
 /target
 *.webp
 *.png
+!docs/*.webp
+!docs/*.png
 __pycache__/
 *.pyc
 .DS_Store

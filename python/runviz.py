@@ -1,4 +1,7 @@
-"""Minimal zero-dependency file-backed telemetry logger for `runviz` (Headless ML Research Visualization Tools).
+"""Minimal zero-dependency non-blocking telemetry logger for `runviz`.
+
+All file I/O (and optional gzip compression) runs on a background writer thread so
+`run.log(...)` never blocks the training loop (~2 us main-thread cost).
 
 Usage:
     import runviz
@@ -10,12 +13,16 @@ Usage:
 
 from __future__ import annotations
 
+import atexit
+import gzip
 import json
 import os
 from pathlib import Path
 import platform
+import queue
 import socket
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -35,7 +42,6 @@ def _probe_hardware() -> dict[str, Any]:
         "arch": platform.machine(),
         "cpu_cores": os.cpu_count() or 0,
     }
-    # Prefer nvidia-smi (fast, zero-import), fallback to torch.cuda, then macOS Metal/sysctl.
     smi = _cmd_out(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"])
     if smi:
         gpus = []
@@ -68,26 +74,69 @@ def _probe_git() -> dict[str, Any]:
 
 
 class Run:
-    def __init__(self, dir: str | Path, config: dict[str, Any] | None = None, *, resume_from: str | Path | None = None):
+    def __init__(
+        self,
+        dir: str | Path,
+        config: dict[str, Any] | None = None,
+        *,
+        resume_from: str | Path | None = None,
+        compress: bool = False,
+    ):
         self.dir = Path(dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.t0 = time.monotonic()
         self.t_prev = self.t0
         self.step = 0
-        self._log_path = self.dir / "log.jsonl"
-        self._fh = self._log_path.open("a", encoding="utf-8")
+        self._closed = False
+        self._compress = bool(compress)
+        self._log_path = self.dir / ("log.jsonl.gz" if self._compress else "log.jsonl")
+        self._q: queue.SimpleQueue[dict[str, Any] | None] = queue.SimpleQueue()
 
+        # Offload hardware/git probe + meta.json + batched JSONL/gzip writes off the main thread.
+        self._thread = threading.Thread(
+            target=self._worker,
+            args=(config or {}, str(resume_from) if resume_from is not None else None, round(time.time(), 3)),
+            daemon=True,
+            name="runviz-writer",
+        )
+        self._thread.start()
+        atexit.register(self.finish)
+
+    def _worker(self, config: dict[str, Any], resume_from: str | None, started_clock_s: float) -> None:
         meta: dict[str, Any] = {
-            "started_clock_s": round(time.time(), 3),
-            "config": config or {},
+            "started_clock_s": started_clock_s,
+            "config": config,
             "hardware": _probe_hardware(),
         }
         git_info = _probe_git()
         if git_info:
             meta["git"] = git_info
         if resume_from is not None:
-            meta["resume_from"] = str(resume_from)
+            meta["resume_from"] = resume_from
         (self.dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+        opener = (lambda p: gzip.open(p, "at", encoding="utf-8", compresslevel=3)) if self._compress else (lambda p: p.open("a", encoding="utf-8"))
+        with opener(self._log_path) as fh:
+            while True:
+                item = self._q.get()
+                if item is None:
+                    break
+                # Drain any queued items in one batch before flushing so NFS/FUSE stays fast.
+                batch = [item]
+                done = False
+                while True:
+                    try:
+                        nxt = self._q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        done = True
+                        break
+                    batch.append(nxt)
+                fh.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in batch))
+                fh.flush()
+                if done:
+                    break
 
     def log(self, metrics: dict[str, Any], *, step: int | None = None) -> None:
         now = time.monotonic()
@@ -100,8 +149,7 @@ class Run:
             **metrics,
         }
         self.t_prev = now
-        self._fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
-        self._fh.flush()
+        self._q.put_nowait(rec)
 
     def media(self, name: str, path: str | Path, *, step: int | None = None, caption: str = "") -> None:
         rec: dict[str, Any] = {
@@ -113,13 +161,15 @@ class Run:
         }
         if caption:
             rec["caption"] = caption
-        self._fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
-        self._fh.flush()
+        self._q.put_nowait(rec)
 
     def finish(self) -> None:
-        if not self._fh.closed:
-            self._fh.flush()
-            self._fh.close()
+        if self._closed:
+            return
+        self._closed = True
+        self._q.put_nowait(None)
+        if self._thread.is_alive():
+            self._thread.join(timeout=10.0)
 
     def __enter__(self) -> "Run":
         return self
@@ -128,5 +178,11 @@ class Run:
         self.finish()
 
 
-def init(dir: str | Path, config: dict[str, Any] | None = None, *, resume_from: str | Path | None = None) -> Run:
-    return Run(dir, config=config, resume_from=resume_from)
+def init(
+    dir: str | Path,
+    config: dict[str, Any] | None = None,
+    *,
+    resume_from: str | Path | None = None,
+    compress: bool = False,
+) -> Run:
+    return Run(dir, config=config, resume_from=resume_from, compress=compress)
