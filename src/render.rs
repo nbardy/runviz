@@ -208,7 +208,9 @@ impl PanelSpec {
     }
 }
 
-fn parse_axis_group(raw: &str, default_scale: YScale) -> Result<(Option<(f64, f64)>, YScale, Vec<String>), String> {
+type AxisGroup = (Option<(f64, f64)>, YScale, Vec<String>);
+
+fn parse_axis_group(raw: &str, default_scale: YScale) -> Result<AxisGroup, String> {
     let mut s = raw.trim();
     let mut range = None;
     if let Some(rest) = s.strip_prefix('[') {
@@ -406,7 +408,7 @@ pub fn compact_run_keys(raw: &[String]) -> Vec<(String, String)> {
     for (i, (orig, diff)) in raw.iter().zip(diffs.iter()).enumerate() {
         let h4 = fnv1a_hash4(orig);
         let tok = diff
-            .split(|c: char| matches!(c, '_' | '-' | '/' | ' '))
+            .split(['_', '-', '/', ' '])
             .find(|seg| !seg.is_empty())
             .unwrap_or(diff.as_str());
         let key = if orig.len() <= 12 {
@@ -505,7 +507,7 @@ pub fn render_spec(tables: &[Table], spec: &RenderSpec, out_path: &Path) -> Resu
     }
 
     let n = spec.panels.len();
-    let cols = spec.cols.unwrap_or_else(|| match n {
+    let cols = spec.cols.unwrap_or(match n {
         1 => 1,
         2 => 2,
         3..=4 => 2,
@@ -517,6 +519,7 @@ pub fn render_spec(tables: &[Table], spec: &RenderSpec, out_path: &Path) -> Resu
     let gap = 6.0_f32;
     let pw = ((spec.width as f32 - 2.0 * pad - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(100.0);
     let ph = ((spec.height as f32 - 2.0 * pad - header_h - gap * (rows.saturating_sub(1) as f32)) / rows as f32).max(70.0);
+    let ctx = RenderCtx { tables, run_keys: &run_keys, x_vecs: &x_vecs, spec };
 
     for (pi, panel) in spec.panels.iter().enumerate() {
         let px = pad + (pi % cols) as f32 * (pw + gap);
@@ -539,13 +542,20 @@ pub fn render_spec(tables: &[Table], spec: &RenderSpec, out_path: &Path) -> Resu
 
         // Thin exhaustive dispatcher over PanelKind
         match panel.kind {
-            PanelKind::Line => render_line_panel(&mut pix.as_mut(), &mut fc, tables, &run_keys, &x_vecs, spec, panel, &pb),
-            PanelKind::Scatter => render_scatter_panel(&mut pix.as_mut(), &mut fc, tables, &run_keys, &x_vecs, spec, panel, &pb),
-            PanelKind::Hist => render_hist_panel(&mut pix.as_mut(), &mut fc, tables, &x_vecs, spec, panel, &pb),
+            PanelKind::Line => render_line_panel(&mut pix.as_mut(), &mut fc, &ctx, panel, &pb),
+            PanelKind::Scatter => render_scatter_panel(&mut pix.as_mut(), &mut fc, &ctx, panel, &pb),
+            PanelKind::Hist => render_hist_panel(&mut pix.as_mut(), &mut fc, &ctx, panel, &pb),
         }
     }
 
     save_pixmap(&pix, out_path)
+}
+
+struct RenderCtx<'a> {
+    tables: &'a [Table],
+    run_keys: &'a [(String, String)],
+    x_vecs: &'a [Vec<f64>],
+    spec: &'a RenderSpec,
 }
 
 struct LineSeries {
@@ -570,16 +580,8 @@ fn eval_series_xy(expr_spec: &str, tbl: &Table, default_x: &[f64]) -> Option<(Ve
     Some((x, y))
 }
 
-fn render_line_panel(
-    pix: &mut PixmapMut<'_>,
-    fc: &mut FontCache,
-    tables: &[Table],
-    run_keys: &[(String, String)],
-    x_vecs: &[Vec<f64>],
-    spec: &RenderSpec,
-    panel: &PanelSpec,
-    pb: &PanelBox,
-) {
+fn render_line_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCtx<'_>, panel: &PanelSpec, pb: &PanelBox) {
+    let (tables, run_keys, x_vecs, spec) = (ctx.tables, ctx.run_keys, ctx.x_vecs, ctx.spec);
     let compare = tables.len() > 1;
     let use_smooth = !matches!(spec.smooth, SmoothMode::Off);
     let mut series = Vec::new();
@@ -690,7 +692,7 @@ fn render_line_panel(
             if let Some(&sx_val) = x_vecs[0].get(seam_idx) {
                 if sx_val.is_finite() && sx_val >= x_min && sx_val <= x_max {
                     let sx = map_x(sx_val);
-                    draw_line(pix, sx, pb.plot_y, sx, pb.plot_y + pb.plot_h, SEAM_COL, 1.1, true);
+                    draw_vdashed(pix, sx, pb.plot_y, pb.plot_y + pb.plot_h, SEAM_COL, 1.1);
                 }
             }
         }
@@ -729,16 +731,8 @@ fn render_line_panel(
     draw_panel_header(pix, fc, pb, &panel.id, &format!("{}{sc_tag}", panel.title), &legend);
 }
 
-fn render_scatter_panel(
-    pix: &mut PixmapMut<'_>,
-    fc: &mut FontCache,
-    tables: &[Table],
-    run_keys: &[(String, String)],
-    x_vecs: &[Vec<f64>],
-    spec: &RenderSpec,
-    panel: &PanelSpec,
-    pb: &PanelBox,
-) {
+fn render_scatter_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCtx<'_>, panel: &PanelSpec, pb: &PanelBox) {
+    let (tables, run_keys, x_vecs, spec) = (ctx.tables, ctx.run_keys, ctx.x_vecs, ctx.spec);
     // Supports `x:y`, `x:y:color`, or plain `y` (uses global `--x`).
     struct Pts {
         label: String,
@@ -824,15 +818,8 @@ fn render_scatter_panel(
     draw_panel_header(pix, fc, pb, &panel.id, &panel.title, &legend);
 }
 
-fn render_hist_panel(
-    pix: &mut PixmapMut<'_>,
-    fc: &mut FontCache,
-    tables: &[Table],
-    x_vecs: &[Vec<f64>],
-    spec: &RenderSpec,
-    panel: &PanelSpec,
-    pb: &PanelBox,
-) {
+fn render_hist_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCtx<'_>, panel: &PanelSpec, pb: &PanelBox) {
+    let (tables, x_vecs, spec) = (ctx.tables, ctx.x_vecs, ctx.spec);
     let mut vals: Vec<f64> = Vec::new();
     for (ti, tbl) in tables.iter().enumerate() {
         for expr_str in &panel.y_exprs {
@@ -878,7 +865,7 @@ fn render_hist_panel(
     let p95 = vals[((vals.len() as f64 * 0.95) as usize).min(vals.len() - 1)];
     for (v, c) in [(mean, [255, 209, 102, 230]), (p95, [247, 37, 133, 230])] {
         let sx = pb.plot_x + (((v - v_min) / span).clamp(0.0, 1.0) as f32) * pb.plot_w;
-        draw_line(pix, sx, pb.plot_y, sx, pb.plot_y + pb.plot_h, c, 1.3, true);
+        draw_vdashed(pix, sx, pb.plot_y, pb.plot_y + pb.plot_h, c, 1.3);
     }
     let stats = format!("μ={} p95={}", fmt_num(mean), fmt_num(p95));
     draw_right_badges(pix, fc, pb, vec![(pb.plot_y + 18.0, stats, PALETTE[4])]);
@@ -965,7 +952,7 @@ fn draw_right_badges(pix: &mut PixmapMut<'_>, fc: &mut FontCache, pb: &PanelBox,
             ys[i] = (ys[i + 1] - gap).max(top_lim);
         }
     }
-    for (by, (_, txt, col)) in ys.into_iter().zip(badges.into_iter()) {
+    for (by, (_, txt, col)) in ys.into_iter().zip(badges) {
         let tw = fc.measure(&txt, sz);
         let bx = (pb.plot_x + pb.plot_w - tw - 6.0).max(pb.plot_x + 2.0);
         fill_rect(pix, bx - 3.0, by - 6.5, tw + 6.0, 13.5, [15, 17, 22, 225]);
@@ -1060,8 +1047,7 @@ pub fn render_gallery(
         let sc = (tw as f32 / img.width().max(1) as f32).min(th as f32 / img.height().max(1) as f32);
         let dx = ox as f32 + (tw as f32 - img.width() as f32 * sc) * 0.5;
         let dy = (oy + hdr) as f32 + (th as f32 - img.height() as f32 * sc) * 0.5;
-        let mut paint = tiny_skia::PixmapPaint::default();
-        paint.quality = tiny_skia::FilterQuality::Bilinear;
+        let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
         out.draw_pixmap(0, 0, img.as_ref(), &paint, Transform::from_scale(sc, sc).post_translate(dx, dy), None);
         stroke_rect(&mut out.as_mut(), ox as f32, oy as f32, tw as f32, (th + hdr) as f32, BORDER);
     }
@@ -1184,15 +1170,14 @@ fn stroke_rect(pix: &mut PixmapMut<'_>, x: f32, y: f32, w: f32, h: f32, rgba: [u
     vline_fast(pix, x + w - 1.0, y, y + h, rgba);
 }
 
-fn draw_line(pix: &mut PixmapMut<'_>, x0: f32, y0: f32, x1: f32, y1: f32, rgba: [u8; 4], width: f32, dashed: bool) {
+fn draw_vdashed(pix: &mut PixmapMut<'_>, x: f32, y0: f32, y1: f32, rgba: [u8; 4], width: f32) {
     let mut pb = PathBuilder::new();
-    pb.move_to(x0, y0);
-    pb.line_to(x1, y1);
+    pb.move_to(x, y0);
+    pb.line_to(x, y1);
     let Some(path) = pb.finish() else { return };
     let mut paint = Paint::default();
     paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
-    let mut stroke = Stroke { width, ..Stroke::default() };
-    if dashed { stroke.dash = StrokeDash::new(vec![4.0, 3.0], 0.0); }
+    let stroke = Stroke { width, dash: StrokeDash::new(vec![4.0, 3.0], 0.0), ..Stroke::default() };
     pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }
 

@@ -113,8 +113,8 @@ pub fn run_summary(
             }
         );
         println!(
-            "{:<22} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10}  {}",
-            "metric", "first", "min", "max", "last", "tail10%", "slope/dx", "flags"
+            "{:<22} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10}  flags",
+            "metric", "first", "min", "max", "last", "tail10%", "slope/dx"
         );
         for (m, _n, first, min, max, last, tail, slope, flags) in rows {
             println!(

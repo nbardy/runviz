@@ -195,7 +195,7 @@ pub fn save_webp_fast(rgba: &[u8], width: u32, height: u32, out_path: &Path) -> 
     let hdr = format!("P6\n{width} {height}\n255\n");
     let mut ppm = Vec::with_capacity(hdr.len() + (width * height * 3) as usize);
     ppm.extend_from_slice(hdr.as_bytes());
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         ppm.push(px[0]);
         ppm.push(px[1]);
         ppm.push(px[2]);

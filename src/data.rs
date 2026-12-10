@@ -24,6 +24,13 @@ pub struct Table {
     pub media: Vec<MediaItem>,
 }
 
+pub fn find_log_file(dir: &Path) -> Option<PathBuf> {
+    ["log.jsonl", "log.jsonl.gz", "train.jsonl", "metrics.jsonl"]
+        .iter()
+        .map(|f| dir.join(f))
+        .find(|p| p.is_file())
+}
+
 impl Table {
     /// Load either a run directory (following `meta.json` `resume_from` lineage!) or a `.jsonl`/`.csv` file.
     pub fn load_path(path: &Path) -> Result<Self, String> {
@@ -34,10 +41,7 @@ impl Table {
     /// Load a single run directory or file without following `resume_from` lineage.
     pub fn load_single(path: &Path) -> Result<Self, String> {
         if path.is_dir() {
-            let log_file = ["log.jsonl", "log.jsonl.gz", "train.jsonl", "metrics.jsonl"]
-                .iter()
-                .map(|f| path.join(f))
-                .find(|p| p.is_file())
+            let log_file = find_log_file(path)
                 .ok_or_else(|| format!("no log.jsonl(.gz) or metrics.jsonl found in {}", path.display()))?;
             let mut cur = Self::load_file(&log_file)?;
             if let Some(dn) = path.file_name().and_then(|s| s.to_str()) {

@@ -7,8 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::data::Table;
+use crate::data::{find_log_file, Table};
 use crate::render::compact_run_keys;
+use crate::toon::unquote;
 
 #[derive(Clone, Debug, Default)]
 pub struct RunSetSpec {
@@ -55,18 +56,16 @@ impl RunSetFile {
             }
             let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
             if indent == 0 {
-                in_sets = false;
+                in_sets = trimmed == "sets:";
                 cur_set = None;
                 in_where = false;
-                if trimmed == "sets:" {
-                    in_sets = true;
-                    continue;
-                }
-                if let Some((k, v)) = trimmed.split_once(':') {
-                    if k.trim().eq_ignore_ascii_case("runs_dir") {
-                        let val = unquote(v.trim());
-                        if !val.is_empty() {
-                            out.runs_dir = Some(PathBuf::from(val));
+                if !in_sets {
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("runs_dir") {
+                            let val = unquote(v.trim());
+                            if !val.is_empty() {
+                                out.runs_dir = Some(PathBuf::from(val));
+                            }
                         }
                     }
                 }
@@ -104,30 +103,15 @@ impl RunSetFile {
                             spec.where_preds.push(val);
                         }
                     }
-                    "rank_by" | "by" => {
-                        if !val.is_empty() {
-                            spec.rank_by = Some(val);
-                        }
-                    }
-                    "top" => {
-                        if !val.is_empty() {
-                            spec.top = Some(val.parse().map_err(|_| format!("bad top '{val}'"))?);
-                        }
+                    "rank_by" | "by" if !val.is_empty() => spec.rank_by = Some(val),
+                    "top" if !val.is_empty() => {
+                        spec.top = Some(val.parse().map_err(|_| format!("bad top '{val}'"))?);
                     }
                     _ => {}
                 }
             }
         }
         Ok(out)
-    }
-}
-
-fn unquote(s: &str) -> String {
-    let t = s.trim();
-    if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
-        t[1..t.len().saturating_sub(1)].to_string()
-    } else {
-        t.to_string()
     }
 }
 
@@ -138,41 +122,27 @@ pub struct RunEntry {
     pub status: String,
     pub rows: usize,
     pub disk_mb: f64,
-    pub config: Value,
     pub table: Table,
     pub score: f64,
     pub last_val: f64,
 }
 
-#[derive(Clone, Debug)]
 enum FieldVal {
     Num(f64),
     Str(String),
     Missing,
 }
 
-fn find_log_file(dir: &Path) -> Option<PathBuf> {
-    ["log.jsonl", "log.jsonl.gz", "train.jsonl", "metrics.jsonl"]
-        .iter()
-        .map(|f| dir.join(f))
-        .find(|p| p.is_file())
-}
-
 fn load_config(dir: &Path) -> Value {
-    if let Ok(txt) = fs::read_to_string(dir.join("meta.json")) {
-        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-            if let Some(cfg) = v.get("config") {
-                if cfg.is_object() {
-                    return cfg.clone();
-                }
+    for fname in ["meta.json", "config.json"] {
+        let Ok(txt) = fs::read_to_string(dir.join(fname)) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+        if fname == "meta.json" {
+            if let Some(cfg) = v.get("config").filter(|c| c.is_object()) {
+                return cfg.clone();
             }
-            return v;
         }
-    }
-    if let Ok(txt) = fs::read_to_string(dir.join("config.json")) {
-        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-            return v;
-        }
+        return v;
     }
     Value::Null
 }
@@ -182,16 +152,10 @@ fn dir_size_bytes(dir: &Path, depth: usize) -> u64 {
         return 0;
     }
     let Ok(rd) = fs::read_dir(dir) else { return 0 };
-    let mut tot = 0u64;
-    for ent in rd.flatten() {
-        let Ok(md) = ent.metadata() else { continue };
-        if md.is_file() {
-            tot += md.len();
-        } else if md.is_dir() {
-            tot += dir_size_bytes(&ent.path(), depth - 1);
-        }
-    }
-    tot
+    rd.flatten()
+        .filter_map(|e| e.metadata().ok().map(|m| (e.path(), m)))
+        .map(|(p, m)| if m.is_file() { m.len() } else if m.is_dir() { dir_size_bytes(&p, depth - 1) } else { 0 })
+        .sum()
 }
 
 fn col_agg(table: &Table, agg: &str, col: &str) -> Option<f64> {
@@ -201,22 +165,24 @@ fn col_agg(table: &Table, agg: &str, col: &str) -> Option<f64> {
         "max" => iter.reduce(f64::max),
         "min" => iter.reduce(f64::min),
         "first" => iter.next(),
-        "last" => iter.last(),
+        "last" => iter.next_back(),
         _ => None,
     }
 }
 
-fn eval_field(entry: &RunEntry, raw: &str) -> FieldVal {
-    let expr = raw.trim();
+fn is_meta_lhs(lhs: &str) -> bool {
+    matches!(lhs, "name" | "status" | "disk_mb") || lhs.starts_with("config.")
+}
+
+fn eval_meta_field(name: &str, status: &str, disk_mb: f64, config: &Value, expr: &str) -> FieldVal {
     match expr {
-        "name" => return FieldVal::Str(entry.name.clone()),
-        "status" => return FieldVal::Str(entry.status.clone()),
-        "rows" => return FieldVal::Num(entry.rows as f64),
-        "disk_mb" => return FieldVal::Num(entry.disk_mb),
+        "name" => return FieldVal::Str(name.to_string()),
+        "status" => return FieldVal::Str(status.to_string()),
+        "disk_mb" => return FieldVal::Num(disk_mb),
         _ => {}
     }
     if let Some(rest) = expr.strip_prefix("config.") {
-        let mut cur = &entry.config;
+        let mut cur = config;
         for part in rest.split('.') {
             cur = match cur.get(part) {
                 Some(v) => v,
@@ -231,18 +197,23 @@ fn eval_field(entry: &RunEntry, raw: &str) -> FieldVal {
             other => FieldVal::Str(other.to_string()),
         };
     }
+    FieldVal::Missing
+}
+
+fn eval_table_field(table: &Table, expr: &str) -> FieldVal {
+    if expr == "rows" {
+        return FieldVal::Num(table.len as f64);
+    }
     for agg in ["max", "min", "last", "first"] {
         if let Some(inner) = expr
             .strip_prefix(agg)
             .and_then(|s| s.strip_prefix('('))
             .and_then(|s| s.strip_suffix(')'))
         {
-            return col_agg(&entry.table, agg, inner.trim())
-                .map_or(FieldVal::Missing, FieldVal::Num);
+            return col_agg(table, agg, inner.trim()).map_or(FieldVal::Missing, FieldVal::Num);
         }
     }
-    // Bare column name defaults to `last(col)`
-    col_agg(&entry.table, "last", expr).map_or(FieldVal::Missing, FieldVal::Num)
+    col_agg(table, "last", expr).map_or(FieldVal::Missing, FieldVal::Num)
 }
 
 fn split_pred(pred: &str) -> Result<(&str, &str, &str), String> {
@@ -254,34 +225,33 @@ fn split_pred(pred: &str) -> Result<(&str, &str, &str), String> {
     Err(format!("invalid predicate '{pred}' (expected op: ==, !=, <, <=, >, >=, ~, !~)"))
 }
 
-pub fn eval_predicate(entry: &RunEntry, pred: &str) -> Result<bool, String> {
-    let (lhs, op, rhs_raw) = split_pred(pred)?;
+fn compare_field(val: FieldVal, op: &str, rhs_raw: &str) -> bool {
     let rhs = unquote(rhs_raw);
     let rhs_num = match rhs.as_str() {
         "true" => Some(1.0),
         "false" => Some(0.0),
         _ => rhs.parse::<f64>().ok(),
     };
-    match eval_field(entry, lhs) {
+    match val {
         FieldVal::Num(v) => match op {
-            "==" => Ok(rhs_num.is_some_and(|r| (v - r).abs() <= 1e-9)),
-            "!=" => Ok(rhs_num.is_none_or(|r| (v - r).abs() > 1e-9)),
-            "<" => Ok(rhs_num.is_some_and(|r| v < r)),
-            "<=" => Ok(rhs_num.is_some_and(|r| v <= r)),
-            ">" => Ok(rhs_num.is_some_and(|r| v > r)),
-            ">=" => Ok(rhs_num.is_some_and(|r| v >= r)),
-            "~" => Ok(v.to_string().contains(&rhs)),
-            "!~" => Ok(!v.to_string().contains(&rhs)),
-            _ => Ok(false),
+            "==" => rhs_num.is_some_and(|r| (v - r).abs() <= 1e-9),
+            "!=" => rhs_num.is_none_or(|r| (v - r).abs() > 1e-9),
+            "<" => rhs_num.is_some_and(|r| v < r),
+            "<=" => rhs_num.is_some_and(|r| v <= r),
+            ">" => rhs_num.is_some_and(|r| v > r),
+            ">=" => rhs_num.is_some_and(|r| v >= r),
+            "~" => v.to_string().contains(&rhs),
+            "!~" => !v.to_string().contains(&rhs),
+            _ => false,
         },
         FieldVal::Str(s) => match op {
-            "==" => Ok(s == rhs),
-            "!=" => Ok(s != rhs),
-            "~" => Ok(s.contains(&rhs)),
-            "!~" => Ok(!s.contains(&rhs)),
-            _ => Ok(false),
+            "==" => s == rhs,
+            "!=" => s != rhs,
+            "~" => s.contains(&rhs),
+            "!~" => !s.contains(&rhs),
+            _ => false,
         },
-        FieldVal::Missing => Ok(matches!(op, "!=" | "!~")),
+        FieldVal::Missing => matches!(op, "!=" | "!~"),
     }
 }
 
@@ -303,6 +273,18 @@ pub fn select_runs(
         .and_then(|a| rank_expr.rfind(')').map(|b| rank_expr[a + 1..b].trim()))
         .unwrap_or(rank_expr.trim());
 
+    // Split predicates into cheap metadata checks (skip parsing JSONL on filtered-out runs!) vs table checks.
+    let mut meta_preds = Vec::new();
+    let mut table_preds = Vec::new();
+    for pred in where_preds {
+        let parsed = split_pred(pred)?;
+        if is_meta_lhs(parsed.0) {
+            meta_preds.push(parsed);
+        } else {
+            table_preds.push(parsed);
+        }
+    }
+
     let mut entries = Vec::new();
     for item in rd.flatten() {
         let p = item.path();
@@ -310,56 +292,52 @@ pub fn select_runs(
             continue;
         }
         let Some(log_file) = find_log_file(&p) else { continue };
-        let Ok(table) = Table::load_single(&p) else { continue };
-        if table.len == 0 {
-            continue;
-        }
         let mtime = fs::metadata(&log_file)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        let status = if mtime > 0.0 && (now - mtime).max(0.0) < 300.0 {
-            "live".to_string()
-        } else {
-            "done".to_string()
-        };
-        let disk_mb = dir_size_bytes(&p, 2) as f64 / (1024.0 * 1024.0);
+        let status = if mtime > 0.0 && (now - mtime).max(0.0) < 300.0 { "live" } else { "done" };
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("run").to_string();
         let config = load_config(&p);
-        let name = p
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("run")
-            .to_string();
-        let rows = table.len;
-        let mut entry = RunEntry {
-            path: p,
-            name,
-            status,
-            rows,
-            disk_mb,
-            config,
-            table,
-            score: f64::NAN,
-            last_val: f64::NAN,
-        };
-        let mut keep = true;
-        for pred in where_preds {
-            if !eval_predicate(&entry, pred)? {
-                keep = false;
-                break;
-            }
-        }
-        if !keep {
+        let need_disk = meta_preds.iter().any(|(l, _, _)| *l == "disk_mb");
+        let disk_mb_opt = if need_disk { Some(dir_size_bytes(&p, 2) as f64 / (1024.0 * 1024.0)) } else { None };
+        if !meta_preds.iter().all(|&(lhs, op, rhs)| {
+            compare_field(eval_meta_field(&name, status, disk_mb_opt.unwrap_or(0.0), &config, lhs), op, rhs)
+        }) {
             continue;
         }
-        entry.score = match eval_field(&entry, &rank_expr) {
+
+        let Ok(table) = Table::load_single(&p) else { continue };
+        if table.len == 0 {
+            continue;
+        }
+        if !table_preds.iter().all(|&(lhs, op, rhs)| compare_field(eval_table_field(&table, lhs), op, rhs)) {
+            continue;
+        }
+
+        let disk_mb = disk_mb_opt.unwrap_or_else(|| dir_size_bytes(&p, 2) as f64 / (1024.0 * 1024.0));
+        let score = match if is_meta_lhs(rank_expr.trim()) {
+            eval_meta_field(&name, status, disk_mb, &config, rank_expr.trim())
+        } else {
+            eval_table_field(&table, rank_expr.trim())
+        } {
             FieldVal::Num(v) => v,
             _ => f64::NEG_INFINITY,
         };
-        entry.last_val = col_agg(&entry.table, "last", score_col).unwrap_or(f64::NAN);
-        entries.push(entry);
+        let last_val = col_agg(&table, "last", score_col).unwrap_or(f64::NAN);
+        let rows = table.len;
+        entries.push(RunEntry {
+            path: p,
+            name,
+            status: status.to_string(),
+            rows,
+            disk_mb,
+            table,
+            score,
+            last_val,
+        });
     }
 
     entries.sort_by(|a, b| {

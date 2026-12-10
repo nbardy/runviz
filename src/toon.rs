@@ -72,11 +72,12 @@ impl RenderSpec {
                 continue;
             }
             // Indented row inside `panels[N]{...}:`
-            if (line.starts_with(' ') || line.starts_with('\t')) && table_cols.is_some() {
-                let cols = table_cols.as_ref().unwrap();
-                let fields = parse_csv_row(trimmed);
-                spec.panels.push(panel_from_fields(cols, &fields)?);
-                continue;
+            if line.starts_with(' ') || line.starts_with('\t') {
+                if let Some(cols) = table_cols.as_ref() {
+                    let fields = parse_csv_row(trimmed);
+                    spec.panels.push(panel_from_fields(cols, &fields)?);
+                    continue;
+                }
             }
             table_cols = None;
 
@@ -309,7 +310,7 @@ fn parse_csv_row(line: &str) -> Vec<String> {
     out
 }
 
-fn unquote(s: &str) -> String {
+pub fn unquote(s: &str) -> String {
     if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
         s[1..s.len() - 1].to_string()
     } else {

@@ -7,7 +7,7 @@
 //! - Functions (NaN-preserving over sparse rows!):
 //!   - Elementwise: `abs(v)`, `log(v)`, `log10(v)`, `sqrt(v)`, `exp(v)`, `clip(v, lo, hi)`
 //!   - Series: `ema(v, alpha)`, `roll(v, win)`, `roll_min(v, win)`, `roll_max(v, win)`,
-//!             `diff(v)`, `cum(v)`, `rate(v, x)`, `norm0(v)`, `ffill(v)`
+//!     `diff(v)`, `cum(v)`, `rate(v, x)`, `norm0(v)`, `ffill(v)`
 
 use crate::data::Table;
 
