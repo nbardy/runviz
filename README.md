@@ -48,11 +48,15 @@ panels[6]{id,kind,title,y,y2,yrange,y2range,scale}:
   dist,hist,Logit Max Dist,logit_max_abs,,,,lin
 ```
 
-## 3. CLI (`render`, `zoom`, `summary`, `gallery`)
+## 3. CLI (`render`, `rank`, `zoom`, `summary`, `gallery`)
 
 ```bash
-# Render ultra-dense WebP + sidecar dash.toon manifest (auto-follows resume_from lineage)
+# Render ultra-dense WebP + sidecar dash.toon manifest (auto-follows resume_from lineage with cumulative counter unwrap)
 runviz render runs/exp2 -c dash.toon -o dash.webp
+
+# Filter & rank runs via named .toon Run Sets (or ad-hoc --where predicates), then auto-overlay top K
+runviz rank -s sets.toon --set clean_v2_top20
+runviz render -s sets.toon --set clean_v2_top20 --top 5 -c dash.toon -o top5.webp
 
 # Overlay multiple runs on cumulative USD or wall time (auto-generates compact run keys + short hash IDs, or pass --labels)
 runviz render runs/a runs/b --overlay -c dash.toon --x "wall_s/3600*8.76" -o usd.webp

@@ -1,8 +1,9 @@
-//! `runviz` — Headless ML Research Visualization Tools: `render`, `zoom`, `summary`, `gallery`.
+//! `runviz` — Headless ML Research Visualization Tools: `render`, `rank`, `zoom`, `summary`, `gallery`.
 
 mod data;
 mod expr;
 mod render;
+mod sets;
 mod summary;
 mod toon;
 mod webp_fast;
@@ -15,6 +16,7 @@ use std::time::Instant;
 
 use data::Table;
 use render::{render_gallery, render_spec, PanelSpec, SmoothMode, YScale};
+use sets::{print_rank_table, select_runs, RunSetFile};
 use summary::run_summary;
 use toon::{parse_dual_scale, parse_range, parse_size, RenderSpec};
 
@@ -33,6 +35,20 @@ enum Cmd {
         cols: Option<usize>,
         title: Option<String>,
         labels: Vec<String>,
+        sets_file: Option<PathBuf>,
+        set_name: Option<String>,
+        where_preds: Vec<String>,
+        rank_by: Option<String>,
+        top: Option<usize>,
+    },
+    Rank {
+        runs_dir: Option<PathBuf>,
+        sets_file: Option<PathBuf>,
+        set_name: Option<String>,
+        where_preds: Vec<String>,
+        rank_by: Option<String>,
+        top: Option<usize>,
+        json: bool,
     },
     Zoom {
         manifest: PathBuf,
@@ -79,6 +95,9 @@ USAGE:
       -p, --panel <spec>    Repeatable: '[line:|scatter:|hist:][Title=][lo:hi][log:]e1,e2 | [lo:hi][log:]e3'
       --size <WxH>          Canvas pixels (default 1600x960)   --cols <N>   --title <text>
       --labels <a,b,c>      Optional short run keys for --overlay (otherwise auto-deduced + short hash ID)
+      -s, --sets <file>     Named run-sets .toon file (with --set <name>, --where <pred>, --by <expr>, --top <N>)
+
+  runviz rank [runs_dir] [-s sets.toon --set <name>] [--where <pred>] [--by max(col)] [--top N] [--json]
 
   runviz zoom <dash.toon> <panel_id> -o <zoom.webp> [--x-range a:b] [--y-range a:b] [--y2-range a:b]
            [--scale lin|log] [--x <expr>] [--smooth <mode>] [--add <expr>] [--add-y2 <expr>] [--size WxH]
@@ -98,17 +117,19 @@ fn parse_args() -> Result<Cmd, String> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") { usage(); }
     match args[0].as_str() {
         "render" | "plot" => parse_render(&args[1..]),
+        "rank" | "top" | "ls" => parse_rank(&args[1..]),
         "zoom" => parse_zoom(&args[1..]),
         "summary" => parse_summary(&args[1..]),
         "gallery" => parse_gallery(&args[1..]),
-        other => Err(format!("unknown subcommand '{other}' (use render, zoom, summary, or gallery)")),
+        other => Err(format!("unknown subcommand '{other}' (use render, rank, zoom, summary, or gallery)")),
     }
 }
 
 fn parse_render(args: &[String]) -> Result<Cmd, String> {
-    let (mut inputs, mut panels_raw, mut labels) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut inputs, mut panels_raw, mut labels, mut where_preds) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut config, mut overlay, mut x_expr, mut x_range, mut smooth, mut size, mut cols, mut title) =
         (None, None, None, None, None, None, None, None);
+    let (mut sets_file, mut set_name, mut rank_by, mut top) = (None, None, None, None);
     let mut y_scale = YScale::Linear;
     let mut out = PathBuf::from("telemetry.webp");
     let mut i = 0;
@@ -126,6 +147,11 @@ fn parse_render(args: &[String]) -> Result<Cmd, String> {
             "--size" => { i += 1; size = Some(parse_size(req(args, i, "--size")?)?); }
             "--cols" => { i += 1; cols = Some(req(args, i, "--cols")?.parse().map_err(|_| "bad --cols")?); }
             "--title" => { i += 1; title = Some(req(args, i, "--title")?.into()); }
+            "-s" | "--sets" => { i += 1; sets_file = Some(PathBuf::from(req(args, i, "--sets")?)); }
+            "--set" => { i += 1; set_name = Some(req(args, i, "--set")?.into()); }
+            "--where" | "-w" => { i += 1; where_preds.push(req(args, i, "--where")?.into()); }
+            "--by" | "--rank-by" => { i += 1; rank_by = Some(req(args, i, "--by")?.into()); }
+            "--top" => { i += 1; top = Some(req(args, i, "--top")?.parse().map_err(|_| "bad --top")?); }
             "--labels" => {
                 i += 1;
                 labels = req(args, i, "--labels")?
@@ -140,7 +166,32 @@ fn parse_render(args: &[String]) -> Result<Cmd, String> {
         }
         i += 1;
     }
-    Ok(Cmd::Render { inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title, labels })
+    Ok(Cmd::Render {
+        inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title, labels,
+        sets_file, set_name, where_preds, rank_by, top,
+    })
+}
+
+fn parse_rank(args: &[String]) -> Result<Cmd, String> {
+    let (mut runs_dir, mut sets_file, mut set_name, mut rank_by, mut top) = (None, None, None, None, None);
+    let mut where_preds = Vec::new();
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-s" | "--sets" => { i += 1; sets_file = Some(PathBuf::from(req(args, i, "--sets")?)); }
+            "--set" => { i += 1; set_name = Some(req(args, i, "--set")?.into()); }
+            "--where" | "-w" => { i += 1; where_preds.push(req(args, i, "--where")?.into()); }
+            "--by" | "--rank-by" => { i += 1; rank_by = Some(req(args, i, "--by")?.into()); }
+            "--top" => { i += 1; top = Some(req(args, i, "--top")?.parse().map_err(|_| "bad --top")?); }
+            "--json" => json = true,
+            "-h" | "--help" => usage(),
+            f if f.starts_with('-') => return Err(format!("unknown flag '{f}'")),
+            p => runs_dir = Some(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+    Ok(Cmd::Rank { runs_dir, sets_file, set_name, where_preds, rank_by, top, json })
 }
 
 fn parse_zoom(args: &[String]) -> Result<Cmd, String> {
@@ -228,10 +279,51 @@ fn load_tables(paths: &[PathBuf], overlay: bool) -> Result<Vec<Table>, String> {
     if overlay { Ok(loaded) } else { Ok(vec![Table::stitch(loaded)?]) }
 }
 
+fn resolve_run_set(
+    runs_dir: Option<PathBuf>,
+    sets_file: Option<PathBuf>,
+    set_name: Option<String>,
+    mut where_preds: Vec<String>,
+    rank_by: Option<String>,
+    top: Option<usize>,
+) -> Result<(Vec<sets::RunEntry>, String), String> {
+    let mut base_dir = runs_dir;
+    let mut final_rank = rank_by;
+    let mut final_top = top;
+    if let Some(sf) = sets_file {
+        let parsed = RunSetFile::load(&sf)?;
+        if base_dir.is_none() {
+            base_dir = parsed.runs_dir;
+        }
+        if let Some(sname) = set_name {
+            let sp = parsed.sets.get(&sname).ok_or_else(|| {
+                let avail: Vec<&str> = parsed.sets.keys().map(String::as_str).collect();
+                format!("run set '{sname}' not found in {} (available: {})", sf.display(), avail.join(", "))
+            })?;
+            let mut merged = sp.where_preds.clone();
+            merged.extend(where_preds);
+            where_preds = merged;
+            if final_rank.is_none() { final_rank = sp.rank_by.clone(); }
+            if final_top.is_none() { final_top = sp.top; }
+        }
+    } else if set_name.is_some() {
+        return Err("--set requires -s/--sets <sets.toon>".into());
+    }
+    let dir = base_dir.ok_or("missing runs directory (pass <runs_dir> or set runs_dir: in sets.toon)")?;
+    select_runs(&dir, &where_preds, final_rank.as_deref(), final_top)
+}
+
 fn dispatch(cmd: Cmd) -> Result<(), String> {
     let t0 = Instant::now();
     match cmd {
-        Cmd::Render { inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title, labels } => {
+        Cmd::Rank { runs_dir, sets_file, set_name, where_preds, rank_by, top, json } => {
+            let (entries, rank_expr) = resolve_run_set(runs_dir, sets_file, set_name, where_preds, rank_by, top)?;
+            print_rank_table(&entries, &rank_expr, json)
+        }
+        Cmd::Render {
+            inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title, labels,
+            sets_file, set_name, where_preds, rank_by, top,
+        } => {
             let mut spec = match config {
                 Some(cp) => RenderSpec::load(&cp)?,
                 None => RenderSpec::default(),
@@ -244,16 +336,36 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
             if let Some(c) = cols { spec.cols = Some(c); }
             if let Some(t) = title { spec.title = Some(t); }
 
-            let run_paths: Vec<PathBuf> = if !inputs.is_empty() {
-                spec.runs = inputs.iter().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()).display().to_string()).collect();
-                inputs
-            } else if !spec.runs.is_empty() {
-                spec.runs.iter().map(PathBuf::from).collect()
+            let from_set = sets_file.is_some() || set_name.is_some() || !where_preds.is_empty();
+            let mut tables: Vec<Table> = if from_set {
+                let rd = if inputs.len() == 1 && inputs[0].is_dir() { Some(inputs[0].clone()) } else { None };
+                let (entries, _) = resolve_run_set(rd, sets_file, set_name, where_preds, rank_by, top)?;
+                if entries.is_empty() {
+                    return Err("run set matched 0 runs".into());
+                }
+                if overlay.is_none() && entries.len() > 1 {
+                    spec.overlay = true;
+                }
+                spec.runs = entries
+                    .iter()
+                    .map(|e| fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone()).display().to_string())
+                    .collect();
+                if spec.overlay {
+                    entries.into_iter().map(|e| e.table).collect()
+                } else {
+                    vec![Table::stitch(entries.into_iter().map(|e| e.table).collect())?]
+                }
             } else {
-                return Err("render requires at least one run dir or jsonl input".into());
+                let run_paths: Vec<PathBuf> = if !inputs.is_empty() {
+                    spec.runs = inputs.iter().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()).display().to_string()).collect();
+                    inputs
+                } else if !spec.runs.is_empty() {
+                    spec.runs.iter().map(PathBuf::from).collect()
+                } else {
+                    return Err("render requires at least one run dir, jsonl input, or --sets/--where".into());
+                };
+                load_tables(&run_paths, spec.overlay)?
             };
-
-            let mut tables = load_tables(&run_paths, spec.overlay)?;
             for (i, lbl) in labels.iter().enumerate() {
                 if let Some(t) = tables.get_mut(i) {
                     t.name = lbl.clone();

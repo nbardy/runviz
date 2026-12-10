@@ -31,6 +31,40 @@ impl Table {
         Self::load_with_lineage(path, &mut visited)
     }
 
+    /// Load a single run directory or file without following `resume_from` lineage.
+    pub fn load_single(path: &Path) -> Result<Self, String> {
+        if path.is_dir() {
+            let log_file = ["log.jsonl", "log.jsonl.gz", "train.jsonl", "metrics.jsonl"]
+                .iter()
+                .map(|f| path.join(f))
+                .find(|p| p.is_file())
+                .ok_or_else(|| format!("no log.jsonl(.gz) or metrics.jsonl found in {}", path.display()))?;
+            let mut cur = Self::load_file(&log_file)?;
+            if let Some(dn) = path.file_name().and_then(|s| s.to_str()) {
+                cur.name = dn.to_string();
+            }
+            Ok(cur)
+        } else {
+            Self::load_file(path)
+        }
+    }
+
+    pub fn truncate_at(&mut self, col: &str, max_val: f64) {
+        let Some(vals) = self.cols.get(col) else { return };
+        let Some(last_keep) = vals.iter().rposition(|&v| v.is_finite() && v <= max_val) else {
+            return;
+        };
+        let new_len = last_keep + 1;
+        if new_len >= self.len {
+            return;
+        }
+        self.len = new_len;
+        for v in self.cols.values_mut() {
+            v.truncate(new_len);
+        }
+        self.seams.retain(|(i, _)| *i < new_len);
+    }
+
     fn load_with_lineage(path: &Path, visited: &mut HashSet<PathBuf>) -> Result<Self, String> {
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if !visited.insert(canon) {
@@ -51,21 +85,23 @@ impl Table {
                                 path.join(p)
                             };
                             if resolved.exists() {
-                                chain.push(Self::load_with_lineage(&resolved, visited)?);
+                                let mut parent_tbl = Self::load_with_lineage(&resolved, visited)?;
+                                if let Some(rs) = v.get("resume_step").and_then(|x| x.as_f64()) {
+                                    if parent_tbl.cols.contains_key("env_steps") {
+                                        parent_tbl.truncate_at("env_steps", rs);
+                                    } else if parent_tbl.cols.contains_key("step") {
+                                        parent_tbl.truncate_at("step", rs);
+                                    }
+                                } else if let Some(ri) = v.get("resume_iter").and_then(|x| x.as_f64()) {
+                                    parent_tbl.truncate_at("iter", ri);
+                                }
+                                chain.push(parent_tbl);
                             }
                         }
                     }
                 }
             }
-            let log_file = ["log.jsonl", "log.jsonl.gz", "train.jsonl", "metrics.jsonl"]
-                .iter()
-                .map(|f| path.join(f))
-                .find(|p| p.is_file())
-                .ok_or_else(|| format!("no log.jsonl(.gz) or train.jsonl found in {}", path.display()))?;
-            let mut cur = Self::load_file(&log_file)?;
-            if let Some(dn) = path.file_name().and_then(|s| s.to_str()) {
-                cur.name = dn.to_string();
-            }
+            let cur = Self::load_single(path)?;
             chain.push(cur);
             Self::stitch(chain)
         } else {
@@ -256,19 +292,40 @@ impl Table {
         }
         let name = tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(" -> ");
 
-        // Offset cumulative `wall_s` across stitched segments so wall time is monotonically continuous!
-        let mut wall_offsets = vec![0.0_f64; tables.len()];
-        let mut acc_wall = 0.0_f64;
-        for (ti, t) in tables.iter().enumerate() {
-            wall_offsets[ti] = acc_wall;
-            if let Some(wv) = t.cols.get("wall_s") {
-                if let Some(&last_w) = wv.iter().rev().find(|v| v.is_finite()) {
-                    acc_wall += last_w;
+        const MONO_COLS: &[&str] = &["wall_s", "elapsed_s", "sec", "env_steps", "step", "iter", "epoch"];
+        // Auto-unwrap monotonic counter columns that reset (< prev_last) across resumed segments!
+        let mut col_offsets: HashMap<&str, Vec<f64>> = HashMap::new();
+        for &mc in MONO_COLS {
+            let mut offs = vec![0.0_f64; tables.len()];
+            let mut acc = 0.0_f64;
+            let mut has_prev = false;
+            for (ti, t) in tables.iter().enumerate() {
+                if let Some(vals) = t.cols.get(mc) {
+                    let first = vals.iter().copied().find(|v| v.is_finite());
+                    let last = vals.iter().rev().copied().find(|v| v.is_finite());
+                    if has_prev {
+                        if let Some(fv) = first {
+                            if mc == "wall_s" || mc == "elapsed_s" || fv < acc {
+                                offs[ti] = acc;
+                            }
+                        }
+                    }
+                    if let Some(lv) = last {
+                        acc = offs[ti] + lv;
+                        has_prev = true;
+                    }
+                } else {
+                    offs[ti] = acc;
                 }
             }
+            col_offsets.insert(mc, offs);
         }
+        let step_resets = col_offsets
+            .get("step")
+            .is_some_and(|offs| offs.iter().any(|&o| o > 0.0));
 
-        if all_have_step {
+        if all_have_step && !step_resets {
+            let wall_offsets = &col_offsets["wall_s"];
             let mut by_step: BTreeMap<i64, HashMap<String, f64>> = BTreeMap::new();
             let mut seam_steps: Vec<(i64, String)> = Vec::new();
             for (ti, t) in tables.iter().enumerate() {
@@ -285,7 +342,9 @@ impl Table {
                     for k in &t.col_order {
                         let v = t.cols[k][i];
                         if v.is_finite() {
-                            let adj = if k == "wall_s" || k == "elapsed_s" { v + wall_offsets[ti] } else { v };
+                            let adj = col_offsets
+                                .get(k.as_str())
+                                .map_or(v, |offs| v + offs[ti]);
                             entry.insert(k.clone(), adj);
                         }
                     }
@@ -322,10 +381,17 @@ impl Table {
             let mut seams = Vec::new();
             let mut off = 0usize;
             for (ti, t) in tables.iter().enumerate() {
-                if ti > 0 { seams.push((off, format!("run {}", ti + 1))); }
+                if ti > 0 { seams.push((off, format!("resume {}", ti + 1))); }
                 for k in &t.col_order {
                     let dst = cols.get_mut(k).unwrap();
-                    dst[off..off + t.len].copy_from_slice(&t.cols[k]);
+                    let delta = col_offsets.get(k.as_str()).map_or(0.0, |offs| offs[ti]);
+                    if delta != 0.0 {
+                        for (j, &v) in t.cols[k].iter().enumerate() {
+                            dst[off + j] = if v.is_finite() { v + delta } else { v };
+                        }
+                    } else {
+                        dst[off..off + t.len].copy_from_slice(&t.cols[k]);
+                    }
                 }
                 off += t.len;
             }
@@ -354,5 +420,41 @@ impl Table {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stitch_unwraps_reset_counters_and_truncates() {
+        let mut p = Table {
+            name: "w32".into(),
+            len: 3,
+            cols: HashMap::from([
+                ("env_steps".into(), vec![0.0, 100.0, 200.0]),
+                ("eval".into(), vec![4.0, 4.4, 4.1]),
+            ]),
+            col_order: vec!["env_steps".into(), "eval".into()],
+            seams: vec![],
+            media: vec![],
+        };
+        p.truncate_at("env_steps", 100.0);
+        assert_eq!(p.len, 2);
+        let c = Table {
+            name: "w33".into(),
+            len: 2,
+            cols: HashMap::from([
+                ("env_steps".into(), vec![0.0, 50.0]),
+                ("eval".into(), vec![4.4, 4.7]),
+            ]),
+            col_order: vec!["env_steps".into(), "eval".into()],
+            seams: vec![],
+            media: vec![],
+        };
+        let stitched = Table::stitch(vec![p, c]).unwrap();
+        assert_eq!(stitched.get_col("env_steps").unwrap(), &[0.0, 100.0, 100.0, 150.0]);
+        assert_eq!(stitched.seams.len(), 1);
     }
 }

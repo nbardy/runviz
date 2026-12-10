@@ -400,10 +400,9 @@ fn strip_common_affixes(items: &[String]) -> Vec<String> {
     }
 }
 
-fn build_compact_run_keys(tables: &[Table]) -> Vec<(String, String)> {
-    let raw: Vec<String> = tables.iter().map(|t| t.name.clone()).collect();
-    let diffs = strip_common_affixes(&raw);
-    let mut out = Vec::with_capacity(tables.len());
+pub fn compact_run_keys(raw: &[String]) -> Vec<(String, String)> {
+    let diffs = strip_common_affixes(raw);
+    let mut out = Vec::with_capacity(raw.len());
     for (i, (orig, diff)) in raw.iter().zip(diffs.iter()).enumerate() {
         let h4 = fnv1a_hash4(orig);
         let tok = diff
@@ -419,7 +418,6 @@ fn build_compact_run_keys(tables: &[Table]) -> Vec<(String, String)> {
         };
         out.push((key, h4));
     }
-    // Guarantee uniqueness even if two runs share the same leading diff token
     let mut seen: HashMap<String, usize> = HashMap::new();
     for (k, _) in &out {
         *seen.entry(k.clone()).or_insert(0) += 1;
@@ -430,6 +428,11 @@ fn build_compact_run_keys(tables: &[Table]) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+fn build_compact_run_keys(tables: &[Table]) -> Vec<(String, String)> {
+    let raw: Vec<String> = tables.iter().map(|t| t.name.clone()).collect();
+    compact_run_keys(&raw)
 }
 
 fn split_alias_expr(raw: &str) -> (Option<&str>, &str) {
