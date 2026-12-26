@@ -158,7 +158,101 @@ def _py_fallback_histogram(
     bins: int,
     scale_code: int,
 ) -> dict[str, Any]:
-    """Pure-Python/NumPy fallback matching Rust `compute_histogram` schema."""
+    """Fast vectorized NumPy (with stdlib fallback) matching Rust `compute_histogram` schema."""
+    bins = max(8, min(128, int(bins)))
+    use_sym = scale_code == _SCALE_SYMLOG
+    try:
+        import numpy as np
+
+        if dtype_code == _DTYPE_F32:
+            arr = np.frombuffer(raw_bytes, dtype="<f4", count=n_elems).astype(np.float64, copy=False)
+        elif dtype_code == _DTYPE_BF16:
+            u16 = np.frombuffer(raw_bytes, dtype="<u2", count=n_elems)
+            u32 = u16.astype(np.uint32) << np.uint32(16)
+            arr = u32.view("<f4").astype(np.float64, copy=False)
+        else:  # f16
+            arr = np.frombuffer(raw_bytes, dtype="<f2", count=n_elems).astype(np.float64, copy=False)
+
+        n_total = int(arr.size)
+        nan_cnt = int(np.isnan(arr).sum())
+        inf_cnt = int(np.isinf(arr).sum())
+        finite = arr[np.isfinite(arr)]
+        nf = int(finite.size)
+        if nf == 0:
+            return {
+                "step": step, "wall_s": round(wall_s, 4), "name": name,
+                "scale": "symlog" if use_sym else "lin",
+                "linthresh": 1e-3, "n": n_total, "nan": nan_cnt, "inf": inf_cnt,
+                "zero_frac": 0.0, "mean": 0.0, "std": 0.0, "rms": 0.0, "skew": 0.0, "kurt": 0.0,
+                "min": 0.0, "max": 0.0, "p001": 0.0, "p01": 0.0, "p05": 0.0, "p10": 0.0,
+                "p25": 0.0, "p50": 0.0, "p75": 0.0, "p90": 0.0, "p95": 0.0, "p99": 0.0, "p999": 0.0,
+                "lo": -1.0, "hi": 1.0, "bins": bins, "counts": [0] * bins, "underflow": 0, "overflow": 0,
+                "flags": ["NAN_INF"] if (nan_cnt or inf_cnt) else ["EMPTY"],
+            }
+
+        zero_frac = float((np.abs(finite) < 1e-7).mean())
+        mean = float(finite.mean())
+        rms = float(np.sqrt(np.mean(finite * finite)))
+        d = finite - mean
+        d2 = d * d
+        var = max(float(d2.mean()), 0.0)
+        std = math.sqrt(var)
+        if std > 1e-12:
+            skew = float((d2 * d).mean()) / (std * std * std)
+            kurt = float((d2 * d2).mean()) / (var * var) - 3.0
+        else:
+            skew, kurt = 0.0, 0.0
+
+        qs = np.quantile(finite, [0.0, 0.001, 0.005, 0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99, 0.995, 0.999, 1.0])
+        min_v, p001, p005, p01, p05, p10, p25, p50, p75, p90, p95, p99, p995, p999, max_v = [float(x) for x in qs]
+
+        core_span = max(p995 - p005, 1e-12)
+        raw_lo, raw_hi = (min_v, max_v) if (max_v - min_v) <= core_span * 1.35 else (p005, p995)
+        lo, hi = _nice_bounds(raw_lo, raw_hi)
+        if raw_lo >= 0.0 and lo < 0.0:
+            lo = 0.0
+        if raw_hi <= 0.0 and hi > 0.0:
+            hi = 0.0
+
+        linthresh = max(std * 0.1, 1e-4)
+        underflow = int((finite < lo).sum())
+        overflow = int((finite > hi).sum())
+        in_rng = finite[(finite >= lo) & (finite <= hi)]
+        if use_sym:
+            t_lo = math.copysign(math.log1p(abs(lo) / linthresh), lo)
+            t_hi = math.copysign(math.log1p(abs(hi) / linthresh), hi)
+            tv = np.sign(in_rng) * np.log1p(np.abs(in_rng) / linthresh)
+            counts_arr, _ = np.histogram(tv, bins=bins, range=(t_lo, t_hi))
+        else:
+            counts_arr, _ = np.histogram(in_rng, bins=bins, range=(lo, hi))
+        counts = [int(c) for c in counts_arr]
+
+        flags: list[str] = []
+        if nan_cnt > 0 or inf_cnt > 0:
+            flags.append("NAN_INF")
+        if zero_frac > 0.85:
+            flags.append("DEAD")
+        if kurt > 25.0 or (rms > 1e-9 and max(abs(min_v), abs(max_v)) > 20.0 * rms):
+            flags.append("SPIKE")
+        if std < 1e-5:
+            flags.append("COLLAPSE")
+        if std > 1e-9 and abs(mean) > 3.0 * std:
+            flags.append("DRIFT")
+
+        return {
+            "step": step, "wall_s": round(wall_s, 4), "name": name,
+            "scale": "symlog" if use_sym else "lin", "linthresh": linthresh,
+            "n": n_total, "nan": nan_cnt, "inf": inf_cnt, "zero_frac": round(zero_frac, 5),
+            "mean": mean, "std": std, "rms": rms, "skew": round(skew, 4), "kurt": round(kurt, 4),
+            "min": min_v, "max": max_v,
+            "p001": p001, "p01": p01, "p05": p05, "p10": p10, "p25": p25, "p50": p50,
+            "p75": p75, "p90": p90, "p95": p95, "p99": p99, "p999": p999,
+            "lo": lo, "hi": hi, "bins": bins, "counts": counts,
+            "underflow": underflow, "overflow": overflow, "flags": flags,
+        }
+    except ImportError:
+        pass
+
     import array
 
     vals: list[float] = []
@@ -190,12 +284,11 @@ def _py_fallback_histogram(
                 zero_cnt += 1
             finite.append(v)
 
-    bins = max(8, min(128, int(bins)))
     n_total = len(vals)
     if not finite:
         return {
             "step": step, "wall_s": round(wall_s, 4), "name": name,
-            "scale": "symlog" if scale_code == _SCALE_SYMLOG else "lin",
+            "scale": "symlog" if use_sym else "lin",
             "linthresh": 1e-3, "n": n_total, "nan": nan_cnt, "inf": inf_cnt,
             "zero_frac": 0.0, "mean": 0.0, "std": 0.0, "rms": 0.0, "skew": 0.0, "kurt": 0.0,
             "min": 0.0, "max": 0.0, "p001": 0.0, "p01": 0.0, "p05": 0.0, "p10": 0.0,
@@ -233,7 +326,6 @@ def _py_fallback_histogram(
         m = max(abs(lo), abs(hi))
         lo, hi = -m, m
 
-    use_sym = scale_code == _SCALE_SYMLOG
     linthresh = max(std * 0.25, 1e-3)
     sym = lambda x: math.copysign(math.asinh(abs(x) / linthresh), x)
     t_lo = sym(lo) if use_sym else lo
@@ -253,7 +345,7 @@ def _py_fallback_histogram(
             counts[b] += 1
 
     zero_frac = zero_cnt / nf
-    flags: list[str] = []
+    flags = []
     if nan_cnt > 0 or inf_cnt > 0:
         flags.append("NAN_INF")
     if zero_frac > 0.85:
@@ -284,14 +376,24 @@ class _HistRingClient:
     Zero GPU synchronization on the main training thread.
     """
 
-    def __init__(self, run_dir: Path, *, ring_bytes: int = 32 * 1024 * 1024, max_queue: int = 256):
+    def __init__(
+        self,
+        run_dir: Path,
+        *,
+        out_jsonl: Path | None = None,
+        ring_bytes: int = 32 * 1024 * 1024,
+        max_queue: int = 256,
+    ):
         self.run_dir = run_dir
-        self.out_jsonl = run_dir / "histograms.jsonl"
+        self.out_jsonl = Path(out_jsonl) if out_jsonl is not None else (run_dir / "histograms.jsonl")
         self.ring_path = run_dir / ".runviz_hist.ring"
         self.capacity = max(4 * 1024 * 1024, (int(ring_bytes) // 8) * 8)
         self._closed = False
         self.dropped = 0
         self._q: queue.Queue[tuple[Any, ...] | None] = queue.Queue(maxsize=max_queue)
+        self._flush_lock = threading.Lock()
+        self._pending = 0
+        self._idle_cond = threading.Condition(self._flush_lock)
 
         # Reusable pinned CPU byte buffer pool keyed by power-of-2 bucket size (for CUDA non_blocking DMA).
         self._pool_lock = threading.Lock()
@@ -473,13 +575,16 @@ class _HistRingClient:
             item = (name, step, wall_s, dtype_code, bins_clamped, scale_code, n, n_bytes, 0, raw_bytes, None)
 
         try:
+            with self._flush_lock:
+                self._pending += 1
             self._q.put_nowait(item)
             return True
         except queue.Full:
+            with self._flush_lock:
+                self._pending = max(0, self._pending - 1)
+                if self._pending == 0:
+                    self._idle_cond.notify_all()
             self.dropped += 1
-            if item[8] and item[9] is not None:
-                # Event still queued on stream; let GC release pinned buffer safely
-                pass
             return False
 
     def _ring_write_frame(self, frame: bytes) -> bool:
@@ -560,9 +665,29 @@ class _HistRingClient:
 
                 if bucket and buf is not None:
                     self._release_pinned(bucket, buf)
+                with self._flush_lock:
+                    self._pending = max(0, self._pending - 1)
+                    if self._pending == 0:
+                        self._idle_cond.notify_all()
         finally:
             if fallback_fh is not None:
                 fallback_fh.close()
+
+    def flush(self, timeout: float = 10.0) -> None:
+        """Wait until all currently enqueued tensors are written (to mmap ring or JSONL)."""
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        with self._flush_lock:
+            while self._pending > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                self._idle_cond.wait(timeout=rem)
+        if self._mm is not None:
+            while time.monotonic() < deadline:
+                rp = struct.unpack_from("<Q", self._mm, 32)[0]
+                if rp >= self._write_pos:
+                    break
+                time.sleep(0.002)
 
     def close(self) -> None:
         if self._closed:
@@ -621,6 +746,7 @@ class Run:
         resume_from: str | Path | None = None,
         compress: bool = False,
         hist_ring_bytes: int = 32 * 1024 * 1024,
+        hist_jsonl: str | Path | None = None,
     ):
         self.dir = Path(dir)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -630,6 +756,7 @@ class Run:
         self._closed = False
         self._compress = bool(compress)
         self._hist_ring_bytes = int(hist_ring_bytes)
+        self._hist_jsonl = Path(hist_jsonl) if hist_jsonl is not None else None
         self._hist_client: _HistRingClient | None = None
         self._hist_lock = threading.Lock()
         self._log_path = self.dir / ("log.jsonl.gz" if self._compress else "log.jsonl")
@@ -651,8 +778,14 @@ class Run:
             return c
         with self._hist_lock:
             if self._hist_client is None:
-                self._hist_client = _HistRingClient(self.dir, ring_bytes=self._hist_ring_bytes)
+                self._hist_client = _HistRingClient(
+                    self.dir, out_jsonl=self._hist_jsonl, ring_bytes=self._hist_ring_bytes
+                )
             return self._hist_client
+
+    def flush_hist(self, timeout: float = 10.0) -> None:
+        if self._hist_client is not None:
+            self._hist_client.flush(timeout=timeout)
 
     def _worker(self, config: dict[str, Any], resume_from: str | None, started_clock_s: float) -> None:
         meta: dict[str, Any] = {
@@ -867,6 +1000,7 @@ def init(
     resume_from: str | Path | None = None,
     compress: bool = False,
     hist_ring_bytes: int = 32 * 1024 * 1024,
+    hist_jsonl: str | Path | None = None,
 ) -> Run:
     return Run(
         dir,
@@ -874,4 +1008,5 @@ def init(
         resume_from=resume_from,
         compress=compress,
         hist_ring_bytes=hist_ring_bytes,
+        hist_jsonl=hist_jsonl,
     )
