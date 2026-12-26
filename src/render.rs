@@ -18,12 +18,12 @@ use crate::summary::fmt_num;
 use crate::toon::RenderSpec;
 use crate::webp_fast::save_webp_fast;
 
-const BG: [u8; 4] = [15, 17, 22, 255];
-const PANEL_BG: [u8; 4] = [21, 24, 32, 255];
-const BORDER: [u8; 4] = [50, 58, 76, 255];
-const GRID: [u8; 4] = [36, 42, 56, 255];
-const TEXT_MAIN: [u8; 4] = [240, 244, 252, 255];
-const TEXT_DIM: [u8; 4] = [190, 198, 218, 255];
+pub(crate) const BG: [u8; 4] = [15, 17, 22, 255];
+pub(crate) const PANEL_BG: [u8; 4] = [21, 24, 32, 255];
+pub(crate) const BORDER: [u8; 4] = [50, 58, 76, 255];
+pub(crate) const GRID: [u8; 4] = [36, 42, 56, 255];
+pub(crate) const TEXT_MAIN: [u8; 4] = [240, 244, 252, 255];
+pub(crate) const TEXT_DIM: [u8; 4] = [190, 198, 218, 255];
 const SEAM_COL: [u8; 4] = [255, 209, 102, 195];
 
 const PALETTE: [[u8; 3]; 16] = [
@@ -296,13 +296,13 @@ struct PanelBox {
     plot_h: f32,
 }
 
-struct FontCache {
+pub(crate) struct FontCache {
     font: Option<Font>,
     glyphs: HashMap<(char, u16), (Metrics, Vec<u8>)>,
 }
 
 impl FontCache {
-    fn load() -> Self {
+    pub(crate) fn load() -> Self {
         Self { font: load_mono_font(), glyphs: HashMap::with_capacity(256) }
     }
 
@@ -312,7 +312,7 @@ impl FontCache {
         Some(self.glyphs.entry((ch, sk)).or_insert_with(|| f.rasterize(ch, size)))
     }
 
-    fn measure(&mut self, text: &str, size: f32) -> f32 {
+    pub(crate) fn measure(&mut self, text: &str, size: f32) -> f32 {
         if self.font.is_none() {
             return text.len() as f32 * size * 0.6;
         }
@@ -325,7 +325,7 @@ impl FontCache {
         w
     }
 
-    fn draw(&mut self, pix: &mut PixmapMut<'_>, text: &str, x: f32, y: f32, size: f32, rgba: [u8; 4]) {
+    pub(crate) fn draw(&mut self, pix: &mut PixmapMut<'_>, text: &str, x: f32, y: f32, size: f32, rgba: [u8; 4]) {
         if self.font.is_none() { return; }
         let (w, h) = (pix.width() as i32, pix.height() as i32);
         let data = pix.data_mut();
@@ -2045,7 +2045,7 @@ fn draw_no_data_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, pb: &PanelBox
     fc.draw(pix, msg, mx, my, 12.0, [255, 160, 160, 255]);
 }
 
-fn draw_hdashed(pix: &mut PixmapMut<'_>, x0: f32, x1: f32, y: f32, rgba: [u8; 4], width: f32) {
+pub(crate) fn draw_hdashed(pix: &mut PixmapMut<'_>, x0: f32, x1: f32, y: f32, rgba: [u8; 4], width: f32) {
     let mut pb = PathBuilder::new();
     pb.move_to(x0, y);
     pb.line_to(x1, y);
@@ -2066,7 +2066,7 @@ fn last_valid_in_range(xs: &[f64], ys: &[f64], x_min: f64, x_max: f64, map_y: &d
     None
 }
 
-fn fill_rect(pix: &mut PixmapMut<'_>, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4]) {
+pub(crate) fn fill_rect(pix: &mut PixmapMut<'_>, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4]) {
     let (pw, ph) = (pix.width() as i32, pix.height() as i32);
     let x0 = (x.floor() as i32).clamp(0, pw);
     let y0 = (y.floor() as i32).clamp(0, ph);
@@ -2102,15 +2102,15 @@ fn fill_rect(pix: &mut PixmapMut<'_>, x: f32, y: f32, w: f32, h: f32, rgba: [u8;
     }
 }
 
-fn hline_fast(pix: &mut PixmapMut<'_>, x0: f32, x1: f32, y: f32, rgba: [u8; 4]) {
+pub(crate) fn hline_fast(pix: &mut PixmapMut<'_>, x0: f32, x1: f32, y: f32, rgba: [u8; 4]) {
     fill_rect(pix, x0, y.round(), (x1 - x0).max(1.0), 1.0, rgba);
 }
 
-fn vline_fast(pix: &mut PixmapMut<'_>, x: f32, y0: f32, y1: f32, rgba: [u8; 4]) {
+pub(crate) fn vline_fast(pix: &mut PixmapMut<'_>, x: f32, y0: f32, y1: f32, rgba: [u8; 4]) {
     fill_rect(pix, x.round(), y0, 1.0, (y1 - y0).max(1.0), rgba);
 }
 
-fn stroke_rect(pix: &mut PixmapMut<'_>, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4]) {
+pub(crate) fn stroke_rect(pix: &mut PixmapMut<'_>, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4]) {
     hline_fast(pix, x, x + w, y, rgba);
     hline_fast(pix, x, x + w, y + h - 1.0, rgba);
     vline_fast(pix, x, y, y + h, rgba);
@@ -2128,7 +2128,7 @@ fn draw_vdashed(pix: &mut PixmapMut<'_>, x: f32, y0: f32, y1: f32, rgba: [u8; 4]
     pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }
 
-fn draw_polyline(pix: &mut PixmapMut<'_>, pts: &[(f32, f32)], rgba: [u8; 4], width: f32) {
+pub(crate) fn draw_polyline(pix: &mut PixmapMut<'_>, pts: &[(f32, f32)], rgba: [u8; 4], width: f32) {
     if pts.len() < 2 {
         if let Some(&(x, y)) = pts.first() { fill_rect(pix, x - 1.5, y - 1.5, 3.0, 3.0, rgba); }
         return;
@@ -2159,7 +2159,7 @@ fn load_mono_font() -> Option<Font> {
     None
 }
 
-fn save_pixmap(pix: &Pixmap, out_path: &Path) -> Result<(), String> {
+pub(crate) fn save_pixmap(pix: &Pixmap, out_path: &Path) -> Result<(), String> {
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;

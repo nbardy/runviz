@@ -28,6 +28,9 @@ import runviz
 
 run = runviz.init("runs/exp2", config={"lr": 0.02}, resume_from="runs/exp1", compress=False)
 run.log({"loss": 0.81, "bpk": 7.82}, step=step)   # queued off main thread; auto-stamps wall_s, dt_s, clock_s
+run.hist("act/pre0_ffn", hidden_states, step=step) # async CUDA->pinned CPU->mmap ring->Rust histogram
+run.hist_model(model, step=step, weights=True)     # async snapshot of all layer weights
+hooks = run.attach_activation_hooks(model, every_n_steps=100)
 run.media("sheet", "contact_sheet.webp", step=step)
 run.finish()
 ```
@@ -70,4 +73,10 @@ runviz summary runs/exp2 --x epoch --metrics bpk,loss,logit_max_abs
 
 # Side-by-side visual progression strip across checkpoints
 runviz gallery runs/exp2 --media sheet -o progression.webp
+
+# Layer activation & weight distributions over time (mmap-ring -> Rust histograms.jsonl)
+runviz hist runs/exp2 --mode histmap -o layer_histmap.webp       # 2D density + quantile ribbons + min/max outliers
+runviz hist runs/exp2 --mode ridgeline -o layer_ridgeline.webp   # overlapping early->late density slices
+runviz hist runs/exp2 --mode layerhist -o layer_snapshot.webp    # cross-layer snapshot matrix + health pills
+runviz hist runs/exp2 --layers "act/*,*attn*" --summary          # compact RMS/zero%/kurt/flag table
 ```

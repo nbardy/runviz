@@ -1,7 +1,9 @@
-//! `runviz` — Headless ML Research Visualization Tools: `render`, `rank`, `zoom`, `summary`, `gallery`.
+//! `runviz` — Headless ML Research Visualization Tools: `render`, `rank`, `zoom`, `summary`, `gallery`, `hist`, `ingest-hist`.
 
 mod data;
 mod expr;
+mod hist;
+mod hist_render;
 mod render;
 mod sets;
 mod summary;
@@ -15,6 +17,8 @@ use std::process;
 use std::time::Instant;
 
 use data::Table;
+use hist::{filter_layers, load_histograms, print_hist_summary, run_ingest_hist};
+use hist_render::{render_histograms, HistMode, HistRenderOpts};
 use render::{prune_empty_panels, render_gallery, render_spec, PanelSpec, SmoothMode, YScale};
 use sets::{print_rank_table, select_runs, RunSetFile};
 use summary::run_summary;
@@ -104,6 +108,24 @@ enum Cmd {
         tile_w: Option<u32>,
         out: PathBuf,
     },
+    IngestHist {
+        ring_path: PathBuf,
+        out_jsonl: PathBuf,
+        parent_pid: Option<u32>,
+    },
+    Hist {
+        input: PathBuf,
+        out: PathBuf,
+        mode: HistMode,
+        symlog: bool,
+        layers: Vec<String>,
+        step: Option<i64>,
+        size: Option<(u32, u32)>,
+        cols: Option<usize>,
+        title: Option<String>,
+        summary: bool,
+        json: bool,
+    },
 }
 
 fn usage() -> ! {
@@ -133,7 +155,18 @@ USAGE:
            [--scale lin|log] [--x <expr>] [--smooth <mode>] [--add <expr>] [--add-y2 <expr>] [--size WxH]
 
   runviz summary <run_or_jsonl>... [--x <expr>] [--metrics m1,m2] [--json]
-  runviz gallery <img_or_run>... [--media <name>] [--labels 'Ep 1|Ep 2'] -o <strip.webp>"
+  runviz gallery <img_or_run>... [--media <name>] [--labels 'Ep 1|Ep 2'] -o <strip.webp>
+
+  runviz hist <run_dir_or_hist_jsonl> -o <out.webp> [OPTIONS]
+      --mode <m>            histmap (default, 2D density+quantiles over time) | ridgeline | layerhist
+      --scale <s|l>         lin (default) | symlog
+      --layers <p1,p2>      Glob or substring filter on layer names (e.g. 'act/*,*attn*')
+      --step <N>            Target step for --mode layerhist (defaults to latest step)
+      --size <WxH>          Canvas pixels (default 1800xAuto)   --cols <N>   --title <text>
+      --summary [--json]    Print compact health/quantile/drift summary table (no image needed)
+
+  runviz ingest-hist <ring_file> <out_histograms.jsonl> [--parent-pid <PID>]
+      Background POSIX mmap ring-buffer consumer (auto-spawned by Python run.hist())"
     );
     process::exit(2);
 }
@@ -151,7 +184,9 @@ fn parse_args() -> Result<Cmd, String> {
         "zoom" => parse_zoom(&args[1..]),
         "summary" => parse_summary(&args[1..]),
         "gallery" => parse_gallery(&args[1..]),
-        other => Err(format!("unknown subcommand '{other}' (use render, rank, zoom, summary, or gallery)")),
+        "hist" | "histmap" | "dist" => parse_hist(&args[1..]),
+        "ingest-hist" => parse_ingest_hist(&args[1..]),
+        other => Err(format!("unknown subcommand '{other}' (use render, rank, zoom, summary, gallery, hist, or ingest-hist)")),
     }
 }
 
@@ -308,6 +343,78 @@ fn parse_gallery(args: &[String]) -> Result<Cmd, String> {
     }
     if inputs.is_empty() { return Err("gallery requires at least one image or run dir".into()); }
     Ok(Cmd::Gallery { inputs, media_name, labels, cols, tile_w, out })
+}
+
+fn parse_ingest_hist(args: &[String]) -> Result<Cmd, String> {
+    let mut pos = Vec::new();
+    let mut parent_pid = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--parent-pid" => {
+                i += 1;
+                parent_pid = Some(req(args, i, "--parent-pid")?.parse().map_err(|_| "bad --parent-pid")?);
+            }
+            "-h" | "--help" => usage(),
+            f if f.starts_with('-') => return Err(format!("unknown ingest-hist flag '{f}'")),
+            p => pos.push(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+    if pos.len() < 2 {
+        return Err("ingest-hist requires <ring_file> <out_histograms.jsonl>".into());
+    }
+    Ok(Cmd::IngestHist {
+        ring_path: pos[0].clone(),
+        out_jsonl: pos[1].clone(),
+        parent_pid,
+    })
+}
+
+fn parse_hist(args: &[String]) -> Result<Cmd, String> {
+    let mut input: Option<PathBuf> = None;
+    let mut out = PathBuf::from("histograms.webp");
+    let mut mode = HistMode::Histmap;
+    let mut symlog = false;
+    let mut layers = Vec::new();
+    let (mut step, mut size, mut cols, mut title) = (None, None, None, None);
+    let (mut summary, mut json) = (false, false);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--out" => { i += 1; out = PathBuf::from(req(args, i, "--out")?); }
+            "--mode" | "-m" => { i += 1; mode = HistMode::parse(req(args, i, "--mode")?)?; }
+            "--scale" => {
+                i += 1;
+                match req(args, i, "--scale")?.trim().to_ascii_lowercase().as_str() {
+                    "lin" | "linear" => symlog = false,
+                    "symlog" | "log" => symlog = true,
+                    other => return Err(format!("invalid --scale '{other}' (use lin or symlog)")),
+                }
+            }
+            "--layers" | "--layer" | "-l" => {
+                i += 1;
+                layers.extend(
+                    req(args, i, "--layers")?
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                );
+            }
+            "--step" => { i += 1; step = Some(req(args, i, "--step")?.parse().map_err(|_| "bad --step")?); }
+            "--size" => { i += 1; size = Some(parse_size(req(args, i, "--size")?)?); }
+            "--cols" => { i += 1; cols = Some(req(args, i, "--cols")?.parse().map_err(|_| "bad --cols")?); }
+            "--title" => { i += 1; title = Some(req(args, i, "--title")?.into()); }
+            "--summary" => summary = true,
+            "--json" => { summary = true; json = true; }
+            "-h" | "--help" => usage(),
+            f if f.starts_with('-') => return Err(format!("unknown hist flag '{f}'")),
+            p => input = Some(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+    let input = input.ok_or("hist requires <run_dir_or_hist_jsonl>")?;
+    Ok(Cmd::Hist { input, out, mode, symlog, layers, step, size, cols, title, summary, json })
 }
 
 fn sidecar_toon_path(out: &Path) -> PathBuf {
@@ -526,6 +633,41 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
             render_gallery(&img_paths, &img_labels, cols, tile_w, &out)?;
             let kb = fs::metadata(&out).map(|m| m.len() as f64 / 1024.0).unwrap_or(0.0);
             eprintln!("[runviz] gallery ({} imgs) -> {} ({:.1} KiB) in {:.1}ms", img_paths.len(), out.display(), kb, t0.elapsed().as_secs_f64() * 1000.0);
+            Ok(())
+        }
+        Cmd::IngestHist { ring_path, out_jsonl, parent_pid } => {
+            run_ingest_hist(&ring_path, &out_jsonl, parent_pid)
+        }
+        Cmd::Hist { input, out, mode, symlog, layers, step, size, cols, title, summary, json } => {
+            let all = load_histograms(&input)?;
+            let selected = filter_layers(&all, &layers);
+            if selected.is_empty() {
+                return Err(format!(
+                    "no layers matched {:?} (available: {} layers)",
+                    layers,
+                    all.len()
+                ));
+            }
+            if summary {
+                return print_hist_summary(&selected, json);
+            }
+            let (width, height) = match size {
+                Some((w, h)) => (w, Some(h)),
+                None => (1800, None),
+            };
+            let opts = HistRenderOpts { mode, symlog, step, width, height, cols, title };
+            render_histograms(&selected, &opts, &out)?;
+            let kb = fs::metadata(&out).map(|m| m.len() as f64 / 1024.0).unwrap_or(0.0);
+            let total_recs: usize = selected.values().map(Vec::len).sum();
+            eprintln!(
+                "[runviz] hist ({:?}, {} layers, {} snapshots) -> {} ({:.1} KiB) in {:.1}ms",
+                mode,
+                selected.len(),
+                total_recs,
+                out.display(),
+                kb,
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
             Ok(())
         }
     }
