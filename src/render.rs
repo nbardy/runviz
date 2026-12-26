@@ -26,7 +26,7 @@ const TEXT_MAIN: [u8; 4] = [240, 244, 252, 255];
 const TEXT_DIM: [u8; 4] = [190, 198, 218, 255];
 const SEAM_COL: [u8; 4] = [255, 209, 102, 195];
 
-const PALETTE: [[u8; 3]; 8] = [
+const PALETTE: [[u8; 3]; 16] = [
     [76, 201, 240],  // cyan
     [255, 159, 28],  // amber
     [122, 229, 130], // mint
@@ -35,6 +35,14 @@ const PALETTE: [[u8; 3]; 8] = [
     [179, 136, 255], // lavender
     [255, 107, 107], // coral
     [46, 196, 182],  // teal
+    [144, 224, 239], // ice blue
+    [244, 162, 97],  // peach
+    [181, 228, 140], // lime
+    [255, 133, 192], // pink
+    [114, 137, 218], // periwinkle
+    [224, 122, 95],  // terracotta
+    [6, 214, 160],   // emerald
+    [216, 226, 220], // silver
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +50,8 @@ pub enum PanelKind {
     Line,
     Scatter,
     Hist,
+    Bar,
+    Heatmap,
 }
 
 impl PanelKind {
@@ -50,7 +60,9 @@ impl PanelKind {
             "line" | "lines" => Ok(Self::Line),
             "scatter" | "pts" => Ok(Self::Scatter),
             "hist" | "histogram" => Ok(Self::Hist),
-            _ => Err(format!("unknown panel kind '{s}' (use line, scatter, or hist)")),
+            "bar" | "bars" | "rank" => Ok(Self::Bar),
+            "heatmap" | "heat" | "matrix" => Ok(Self::Heatmap),
+            _ => Err(format!("unknown panel kind '{s}' (use line, scatter, hist, bar, or heatmap)")),
         }
     }
 
@@ -59,6 +71,8 @@ impl PanelKind {
             Self::Line => "line",
             Self::Scatter => "scatter",
             Self::Hist => "hist",
+            Self::Bar => "bar",
+            Self::Heatmap => "heatmap",
         }
     }
 }
@@ -163,7 +177,14 @@ impl PanelSpec {
     pub fn parse_cli(raw: &str, idx: usize, default_scale: YScale) -> Result<Self, String> {
         let mut s = raw.trim();
         let mut kind = PanelKind::Line;
-        for (pfx, k) in [("scatter:", PanelKind::Scatter), ("hist:", PanelKind::Hist), ("line:", PanelKind::Line)] {
+        for (pfx, k) in [
+            ("heatmap:", PanelKind::Heatmap),
+            ("heat:", PanelKind::Heatmap),
+            ("bar:", PanelKind::Bar),
+            ("scatter:", PanelKind::Scatter),
+            ("hist:", PanelKind::Hist),
+            ("line:", PanelKind::Line),
+        ] {
             if let Some(rest) = s.strip_prefix(pfx) {
                 kind = k;
                 s = rest.trim();
@@ -504,12 +525,14 @@ fn line_series_has_data(
     tables: &[Table],
     x_vecs: &[Vec<f64>],
     x_range: Option<(f64, f64)>,
+    mask_zero: bool,
 ) -> bool {
     let (_, clean_expr) = split_alias_expr(expr_str);
     tables.iter().enumerate().any(|(ti, tbl)| {
-        let Some((xs, ys)) = eval_series_xy(clean_expr, tbl, &x_vecs[ti]) else {
+        let Some((xs, mut ys)) = eval_series_xy(clean_expr, tbl, &x_vecs[ti]) else {
             return false;
         };
+        mask_zeros_inplace(&mut ys, mask_zero);
         xs.iter()
             .zip(ys.iter())
             .any(|(&x, &y)| in_x_range(x, x_range) && y.is_finite() && scale.map(y).is_finite())
@@ -524,6 +547,7 @@ fn scatter_series_has_data(
     x_range: Option<(f64, f64)>,
 ) -> bool {
     let parts: Vec<&str> = expr_str.split(':').map(|s| s.trim()).collect();
+    let eff_x_range = if parts.len() >= 2 { None } else { x_range };
     tables.iter().enumerate().any(|(ti, tbl)| {
         let (x_owned, yv) = match parts.len() {
             1 => match parse_expr(parts[0]).and_then(|a| eval_expr(&a, tbl)) {
@@ -541,7 +565,7 @@ fn scatter_series_has_data(
         let xv = x_owned.as_deref().unwrap_or(&x_vecs[ti]);
         xv.iter()
             .zip(yv.iter())
-            .any(|(&vx, &vy)| in_x_range(vx, x_range) && vy.is_finite() && scale.map(vy).is_finite())
+            .any(|(&vx, &vy)| in_x_range(vx, eff_x_range) && vy.is_finite() && scale.map(vy).is_finite())
     })
 }
 
@@ -550,11 +574,13 @@ fn hist_series_has_data(
     tables: &[Table],
     x_vecs: &[Vec<f64>],
     x_range: Option<(f64, f64)>,
+    mask_zero: bool,
 ) -> bool {
     tables.iter().enumerate().any(|(ti, tbl)| {
-        let Ok(ys) = parse_expr(expr_str).and_then(|a| eval_expr(&a, tbl)) else {
+        let Ok(mut ys) = parse_expr(expr_str).and_then(|a| eval_expr(&a, tbl)) else {
             return false;
         };
+        mask_zeros_inplace(&mut ys, mask_zero);
         ys.iter().enumerate().any(|(i, &y)| {
             if !y.is_finite() {
                 return false;
@@ -593,20 +619,23 @@ pub fn prune_empty_panels(tables: &[Table], spec: &mut RenderSpec) -> Result<Pru
     let orig_height = spec.height;
     let orig_cols = default_grid_cols(orig_panels, spec.cols);
     let orig_rows = orig_panels.div_ceil(orig_cols);
+    let delta_mode = spec.delta_vs.is_some();
 
     let mut dropped_series = 0usize;
     let mut kept = Vec::with_capacity(orig_panels);
     for mut panel in std::mem::take(&mut spec.panels) {
         match panel.kind {
             PanelKind::Line => {
+                let y_scale = if delta_mode { YScale::Linear } else { panel.y_scale };
+                let y2_scale = if delta_mode { YScale::Linear } else { panel.y2_scale };
                 let y_before = panel.y_exprs.len();
                 let y2_before = panel.y2_exprs.len();
                 panel
                     .y_exprs
-                    .retain(|e| line_series_has_data(e, panel.y_scale, tables, &x_vecs, spec.x_range));
+                    .retain(|e| line_series_has_data(e, y_scale, tables, &x_vecs, spec.x_range, spec.mask_zero));
                 panel
                     .y2_exprs
-                    .retain(|e| line_series_has_data(e, panel.y2_scale, tables, &x_vecs, spec.x_range));
+                    .retain(|e| line_series_has_data(e, y2_scale, tables, &x_vecs, spec.x_range, spec.mask_zero));
                 dropped_series +=
                     (y_before - panel.y_exprs.len()) + (y2_before - panel.y2_exprs.len());
                 if panel.y_exprs.is_empty() && !panel.y2_exprs.is_empty() {
@@ -635,7 +664,17 @@ pub fn prune_empty_panels(tables: &[Table], spec: &mut RenderSpec) -> Result<Pru
                 let before = panel.y_exprs.len();
                 panel
                     .y_exprs
-                    .retain(|e| hist_series_has_data(e, tables, &x_vecs, spec.x_range));
+                    .retain(|e| hist_series_has_data(e, tables, &x_vecs, spec.x_range, spec.mask_zero));
+                dropped_series += before - panel.y_exprs.len();
+                if !panel.y_exprs.is_empty() {
+                    kept.push(panel);
+                }
+            }
+            PanelKind::Bar | PanelKind::Heatmap => {
+                let before = panel.y_exprs.len();
+                panel
+                    .y_exprs
+                    .retain(|e| line_series_has_data(e, YScale::Linear, tables, &x_vecs, spec.x_range, spec.mask_zero));
                 dropped_series += before - panel.y_exprs.len();
                 if !panel.y_exprs.is_empty() {
                     kept.push(panel);
@@ -697,28 +736,68 @@ pub fn render_spec(tables: &[Table], spec: &RenderSpec, out_path: &Path) -> Resu
 
     let pad = PANEL_PAD;
     let title_h = if spec.title.is_some() { 22.0_f32 } else { 0.0_f32 };
-    let header_h = header_chrome_h(spec, compare);
-
-    if let Some(title) = &spec.title {
-        fc.draw(&mut pix.as_mut(), title, pad + 2.0, 3.0, 14.0, TEXT_MAIN);
-        let hint = format!("x={}  smooth={}", spec.x, spec.smooth.to_str());
-        let tw = fc.measure(&hint, 11.5);
-        fc.draw(&mut pix.as_mut(), &hint, (spec.width as f32 - pad - tw - 2.0).max(pad), 5.0, 11.5, TEXT_DIM);
-    }
-    if compare {
+    let banner_rows = if compare {
+        let mut rows = 1usize;
         let mut bx = pad + 2.0;
-        let by = title_h + 2.0;
-        for (i, (tbl, (key, h4))) in tables.iter().zip(run_keys.iter()).enumerate() {
-            let col = PALETTE[i % PALETTE.len()];
+        for (tbl, (key, h4)) in tables.iter().zip(run_keys.iter()) {
             let entry = if tbl.name == *key {
                 format!("{key} [{h4}]")
             } else {
-                format!("{key} [{h4}]: {}", short_lbl(&tbl.name, 26))
+                format!("{key} [{h4}]: {}", short_lbl(&tbl.name, 20))
+            };
+            let ew = fc.measure(&entry, 10.5) + 22.0;
+            if bx > pad + 2.0 && bx + ew > spec.width as f32 - pad {
+                rows += 1;
+                bx = pad + 2.0;
+            }
+            bx += ew;
+        }
+        rows.min(3)
+    } else {
+        0
+    };
+    let banner_h = banner_rows as f32 * 16.0 + if banner_rows > 0 { 4.0 } else { 0.0 };
+    let header_h = title_h + banner_h;
+
+    if let Some(title) = &spec.title {
+        fc.draw(&mut pix.as_mut(), title, pad + 2.0, 3.0, 14.0, TEXT_MAIN);
+        let mut hints = vec![format!("x={}", spec.x), format!("smooth={}", spec.smooth.to_str())];
+        if let Some(dv) = &spec.delta_vs { hints.push(format!("Δvs={dv}")); }
+        if spec.mask_zero { hints.push("mask0".into()); }
+        if let Some((lo, hi)) = spec.y_clip { hints.push(format!("clip=p{lo:.0}:p{hi:.0}")); }
+        let hint = hints.join("  ");
+        let tw = fc.measure(&hint, 11.5);
+        fc.draw(&mut pix.as_mut(), &hint, (spec.width as f32 - pad - tw - 2.0).max(pad), 5.0, 11.5, TEXT_DIM);
+    }
+    let delta_ref_idx = resolve_delta_ref(tables, &run_keys, spec.delta_vs.as_deref())?;
+    if compare {
+        let mut bx = pad + 2.0;
+        let mut by = title_h + 2.0;
+        let mut row = 0usize;
+        for (i, (tbl, (key, h4))) in tables.iter().zip(run_keys.iter()).enumerate() {
+            let col = PALETTE[i % PALETTE.len()];
+            let ref_tag = if delta_ref_idx == Some(i) { "★" } else { "" };
+            let entry = if tbl.name == *key {
+                format!("{key}{ref_tag} [{h4}]")
+            } else {
+                format!("{key}{ref_tag} [{h4}]: {}", short_lbl(&tbl.name, 20))
             };
             let ew = fc.measure(&entry, 10.5);
-            if bx + 14.0 + ew > spec.width as f32 - pad { break; }
+            if bx > pad + 2.0 && bx + 14.0 + ew > spec.width as f32 - pad {
+                row += 1;
+                if row >= banner_rows { break; }
+                bx = pad + 2.0;
+                by += 16.0;
+            }
             fill_rect(&mut pix.as_mut(), bx, by + 3.0, 8.0, 7.0, [col[0], col[1], col[2], 255]);
-            fc.draw(&mut pix.as_mut(), &entry, bx + 11.0, by, 10.5, TEXT_DIM);
+            fc.draw(
+                &mut pix.as_mut(),
+                &entry,
+                bx + 11.0,
+                by,
+                10.5,
+                if delta_ref_idx == Some(i) { [255, 224, 130, 255] } else { TEXT_DIM },
+            );
             bx += 22.0 + ew;
         }
     }
@@ -729,7 +808,7 @@ pub fn render_spec(tables: &[Table], spec: &RenderSpec, out_path: &Path) -> Resu
     let gap = PANEL_GAP;
     let pw = ((spec.width as f32 - 2.0 * pad - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(100.0);
     let ph = ((spec.height as f32 - 2.0 * pad - header_h - gap * (rows.saturating_sub(1) as f32)) / rows as f32).max(70.0);
-    let ctx = RenderCtx { tables, run_keys: &run_keys, x_vecs: &x_vecs, spec };
+    let ctx = RenderCtx { tables, run_keys: &run_keys, x_vecs: &x_vecs, spec, delta_ref_idx };
 
     for (pi, panel) in spec.panels.iter().enumerate() {
         let px = pad + (pi % cols) as f32 * (pw + gap);
@@ -755,6 +834,8 @@ pub fn render_spec(tables: &[Table], spec: &RenderSpec, out_path: &Path) -> Resu
             PanelKind::Line => render_line_panel(&mut pix.as_mut(), &mut fc, &ctx, panel, &pb),
             PanelKind::Scatter => render_scatter_panel(&mut pix.as_mut(), &mut fc, &ctx, panel, &pb),
             PanelKind::Hist => render_hist_panel(&mut pix.as_mut(), &mut fc, &ctx, panel, &pb),
+            PanelKind::Bar => render_bar_panel(&mut pix.as_mut(), &mut fc, &ctx, panel, &pb),
+            PanelKind::Heatmap => render_heatmap_panel(&mut pix.as_mut(), &mut fc, &ctx, panel, &pb),
         }
     }
 
@@ -766,12 +847,73 @@ struct RenderCtx<'a> {
     run_keys: &'a [(String, String)],
     x_vecs: &'a [Vec<f64>],
     spec: &'a RenderSpec,
+    delta_ref_idx: Option<usize>,
+}
+
+fn resolve_delta_ref(tables: &[Table], run_keys: &[(String, String)], target: Option<&str>) -> Result<Option<usize>, String> {
+    let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None); };
+    if let Ok(idx) = t.parse::<usize>() {
+        if idx < tables.len() { return Ok(Some(idx)); }
+        return Err(format!("--delta-vs index {idx} out of range (0..{})", tables.len()));
+    }
+    if let Some(i) = run_keys.iter().position(|(k, _)| k.eq_ignore_ascii_case(t)) {
+        return Ok(Some(i));
+    }
+    if let Some(i) = tables.iter().position(|tbl| tbl.name.eq_ignore_ascii_case(t) || tbl.name.contains(t)) {
+        return Ok(Some(i));
+    }
+    let avail: Vec<&str> = run_keys.iter().map(|(k, _)| k.as_str()).collect();
+    Err(format!("--delta-vs '{t}' not found (available: {})", avail.join(", ")))
+}
+
+fn interp_at(ref_xs: &[f64], ref_ys: &[f64], x: f64) -> f64 {
+    let mut pts: Vec<(f64, f64)> = ref_xs
+        .iter()
+        .zip(ref_ys.iter())
+        .filter_map(|(&rx, &ry)| (rx.is_finite() && ry.is_finite()).then_some((rx, ry)))
+        .collect();
+    if pts.is_empty() || !x.is_finite() { return f64::NAN; }
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if pts.len() == 1 {
+        return if (pts[0].0 - x).abs() <= 1e-9 { pts[0].1 } else { f64::NAN };
+    }
+    // Exact or bracketed linear interpolation (no extrapolation beyond ref's range)
+    if x < pts[0].0 - 1e-9 || x > pts.last().unwrap().0 + 1e-9 { return f64::NAN; }
+    if (x - pts[0].0).abs() <= 1e-9 { return pts[0].1; }
+    for w in pts.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        if (x - x1).abs() <= 1e-9 { return y1; }
+        if x >= x0 && x <= x1 {
+            let span = x1 - x0;
+            if span.abs() < 1e-12 { return y1; }
+            return y0 + (y1 - y0) * ((x - x0) / span);
+        }
+    }
+    f64::NAN
+}
+
+fn mask_zeros_inplace(ys: &mut [f64], mask_zero: bool) {
+    if !mask_zero { return; }
+    for v in ys {
+        if v.is_finite() && *v == 0.0 {
+            *v = f64::NAN;
+        }
+    }
+}
+
+fn fmt_signed(v: f64) -> String {
+    if !v.is_finite() { return "nan".into(); }
+    let s = fmt_num(v.abs());
+    if v > 0.0 { format!("+{s}") } else if v < 0.0 { format!("-{s}") } else { "0".into() }
 }
 
 struct LineSeries {
     label: String,
+    short_key: String,
     color: [u8; 3],
     right_axis: bool,
+    is_ref: bool,
     xs: Vec<f64>,
     raw: Vec<f64>,
     smooth: Vec<f64>,
@@ -794,8 +936,10 @@ fn render_line_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCt
     let (tables, run_keys, x_vecs, spec) = (ctx.tables, ctx.run_keys, ctx.x_vecs, ctx.spec);
     let compare = tables.len() > 1;
     let use_smooth = !matches!(spec.smooth, SmoothMode::Off);
+    let delta_mode = ctx.delta_ref_idx.is_some();
+    let eff_y_scale = if delta_mode { YScale::Linear } else { panel.y_scale };
+    let eff_y2_scale = if delta_mode { YScale::Linear } else { panel.y2_scale };
     let mut series = Vec::new();
-    let mut cidx = 0usize;
 
     // Pre-compact metric labels inside this panel (explicit alias=expr wins, else strip shared prefixes!)
     let mut all_exprs: Vec<(bool, &str, Option<&str>, String)> = Vec::new();
@@ -812,8 +956,26 @@ fn render_line_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCt
     for (ei, &(right_axis, clean_expr, alias, _)) in all_exprs.iter().enumerate() {
         let metric_lbl = alias.unwrap_or(short_metric_lbls[ei].as_str());
         let total_exprs = all_exprs.len();
+        let ref_xy: Option<(Vec<f64>, Vec<f64>)> = ctx.delta_ref_idx.and_then(|ri| {
+            let (rx, mut ry) = eval_series_xy(clean_expr, &tables[ri], &x_vecs[ri])?;
+            mask_zeros_inplace(&mut ry, spec.mask_zero);
+            Some((rx, ry))
+        });
+
         for (ti, tbl) in tables.iter().enumerate() {
-            let Some((xs, raw)) = eval_series_xy(clean_expr, tbl, &x_vecs[ti]) else { continue };
+            let Some((xs, mut raw)) = eval_series_xy(clean_expr, tbl, &x_vecs[ti]) else { continue };
+            mask_zeros_inplace(&mut raw, spec.mask_zero);
+            let is_ref = ctx.delta_ref_idx == Some(ti);
+            if let Some((rxs, rys)) = ref_xy.as_ref() {
+                for (i, &x) in xs.iter().enumerate() {
+                    if raw[i].is_finite() {
+                        let rv = interp_at(rxs, rys, x);
+                        raw[i] = if rv.is_finite() { raw[i] - rv } else { f64::NAN };
+                    }
+                }
+            }
+            let finite_cnt = xs.iter().zip(raw.iter()).filter(|(x, y)| x.is_finite() && y.is_finite()).count();
+            if finite_cnt == 0 { continue; }
             let sm = spec.smooth.apply(&raw);
             let rkey = &run_keys[ti].0;
             let lbl = if compare {
@@ -829,33 +991,50 @@ fn render_line_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCt
             } else {
                 metric_lbl.to_string()
             };
+            // Deterministic color keyed by run index (or metric index in single-run mode)
+            let col_idx = if compare {
+                (ti + ei * tables.len()) % PALETTE.len()
+            } else {
+                ei % PALETTE.len()
+            };
             series.push(LineSeries {
                 label: lbl,
-                color: PALETTE[cidx % PALETTE.len()],
+                short_key: if compare { rkey.clone() } else { metric_lbl.to_string() },
+                color: PALETTE[col_idx],
                 right_axis,
+                is_ref,
                 xs,
                 raw,
                 smooth: sm,
             });
-            cidx += 1;
         }
+    }
+
+    if series.is_empty() {
+        draw_no_data_panel(pix, fc, pb, &panel.id, &panel.title);
+        return;
     }
 
     let (x_min, x_max) = spec.x_range.unwrap_or_else(|| {
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
         for s in &series {
-            for &x in &s.xs {
-                if x.is_finite() { lo = lo.min(x); hi = hi.max(x); }
+            for (&x, &y) in s.xs.iter().zip(s.raw.iter()) {
+                if x.is_finite() && y.is_finite() { lo = lo.min(x); hi = hi.max(x); }
             }
         }
-        if lo.is_finite() && hi.is_finite() && (hi - lo).abs() > 1e-12 { (lo, hi) } else { (0.0, 1.0) }
+        // 1-row runs (lo == hi) pad X symmetrically instead of blanking
+        if lo.is_finite() && hi.is_finite() {
+            if (hi - lo).abs() > 1e-12 { (lo, hi) } else { (lo - 0.5, hi + 0.5) }
+        } else {
+            (0.0, 1.0)
+        }
     });
 
-    let compute_y_bounds = |right: bool, scale: YScale, fixed: Option<(f64, f64)>| -> (f64, f64) {
+    let compute_y_bounds = |right: bool, scale: YScale, fixed: Option<(f64, f64)>| -> (f64, f64, usize) {
         if let Some((lo, hi)) = fixed {
-            return (scale.map(lo), scale.map(hi));
+            return (scale.map(lo), scale.map(hi), 0);
         }
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut vals = Vec::new();
         for s in series.iter().filter(|s| s.right_axis == right) {
             for i in 0..s.xs.len() {
                 let x = s.xs[i];
@@ -863,22 +1042,35 @@ fn render_line_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCt
                 for &v in &[s.raw[i], s.smooth[i]] {
                     if v.is_finite() {
                         let m = scale.map(v);
-                        if m.is_finite() { lo = lo.min(m); hi = hi.max(m); }
+                        if m.is_finite() { vals.push(m); }
                     }
                 }
             }
         }
-        if !lo.is_finite() || !hi.is_finite() { (0.0, 1.0) }
-        else if (hi - lo).abs() < 1e-12 { (lo - 0.5, hi + 0.5) }
-        else { let p = (hi - lo) * 0.06; (lo - p, hi + p) }
+        if vals.is_empty() { return (0.0, 1.0, 0); }
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let (mut lo, mut hi, mut clipped) = (vals[0], *vals.last().unwrap(), 0usize);
+        if let Some((plo, phi)) = spec.y_clip {
+            let li = (((vals.len() - 1) as f64) * (plo / 100.0).clamp(0.0, 0.49)).round() as usize;
+            let hi_i = (((vals.len() - 1) as f64) * (phi / 100.0).clamp(0.51, 1.0)).round() as usize;
+            let nlo = vals[li];
+            let nhi = vals[hi_i];
+            if nhi > nlo + 1e-12 {
+                clipped = vals.iter().filter(|&&v| v < nlo || v > nhi).count();
+                lo = nlo;
+                hi = nhi;
+            }
+        }
+        if (hi - lo).abs() < 1e-12 { (lo - 0.5, hi + 0.5, clipped) }
+        else { let p = (hi - lo) * 0.08; (lo - p, hi + p, clipped) }
     };
 
-    let (y1_lo, y1_hi) = compute_y_bounds(false, panel.y_scale, panel.y_range);
+    let (y1_lo, y1_hi, y1_clipped) = compute_y_bounds(false, eff_y_scale, if delta_mode { None } else { panel.y_range });
     let has_y2 = !panel.y2_exprs.is_empty();
-    let (y2_lo, y2_hi) = if has_y2 {
-        compute_y_bounds(true, panel.y2_scale, panel.y2_range)
+    let (y2_lo, y2_hi, _) = if has_y2 {
+        compute_y_bounds(true, eff_y2_scale, if delta_mode { None } else { panel.y2_range })
     } else {
-        (y1_lo, y1_hi)
+        (y1_lo, y1_hi, 0)
     };
 
     let map_x = |x: f64| -> f32 {
@@ -886,7 +1078,7 @@ fn render_line_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCt
         pb.plot_x + (t as f32) * pb.plot_w
     };
     let map_y_for = |right: bool, y: f64| -> Option<f32> {
-        let (sc, lo, hi) = if right { (panel.y2_scale, y2_lo, y2_hi) } else { (panel.y_scale, y1_lo, y1_hi) };
+        let (sc, lo, hi) = if right { (eff_y2_scale, y2_lo, y2_hi) } else { (eff_y_scale, y1_lo, y1_hi) };
         let m = sc.map(y);
         if !m.is_finite() { return None; }
         let t = (m - lo) / (hi - lo).max(1e-12);
@@ -894,7 +1086,14 @@ fn render_line_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCt
     };
 
     // Gridlines + left/right Y ticks + bottom X ticks
-    draw_axes_grid(pix, fc, pb, x_min, x_max, (y1_lo, y1_hi, panel.y_scale), has_y2.then_some((y2_lo, y2_hi, panel.y2_scale)));
+    draw_axes_grid(pix, fc, pb, x_min, x_max, (y1_lo, y1_hi, eff_y_scale), has_y2.then_some((y2_lo, y2_hi, eff_y2_scale)));
+
+    // Dashed y=0 reference line in delta mode
+    if delta_mode && y1_lo <= 0.0 && y1_hi >= 0.0 {
+        if let Some(y0) = map_y_for(false, 0.0) {
+            draw_hdashed(pix, pb.plot_x, pb.plot_x + pb.plot_w, y0, [255, 224, 130, 175], 1.2);
+        }
+    }
 
     // Stitched resume seams
     if !compare {
@@ -908,37 +1107,55 @@ fn render_line_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCt
         }
     }
 
-    // Plot series + collect right-edge value pills
+    // Plot series + collect labeled right-edge value pills (with x-end marker for shorter runs)
     let mut badges: Vec<(f32, String, [u8; 3])> = Vec::new();
     for s in &series {
         let my = |y: f64| map_y_for(s.right_axis, y);
+        let alpha = if delta_mode && s.is_ref { 150 } else { 242 };
+        let lw = if delta_mode && s.is_ref { 1.1 } else { 1.65 };
+        let vals_to_draw = if use_smooth { &s.smooth } else { &s.raw };
         if use_smooth {
-            let raw_pts = collect_screen_pts(&s.xs, &s.raw, x_min, x_max, &map_x, &my, pb.plot_w as usize);
-            draw_polyline(pix, &raw_pts, [s.color[0], s.color[1], s.color[2], 55], 1.0);
-            let sm_pts = collect_screen_pts(&s.xs, &s.smooth, x_min, x_max, &map_x, &my, pb.plot_w as usize);
-            draw_polyline(pix, &sm_pts, [s.color[0], s.color[1], s.color[2], 245], 1.7);
-            if let Some((py, val)) = last_valid_in_range(&s.xs, &s.smooth, x_min, x_max, &my) {
-                badges.push((py, fmt_num(val), s.color));
+            let raw_segs = collect_screen_segs(&s.xs, &s.raw, x_min, x_max, &map_x, &my, pb.plot_w as usize);
+            draw_polyline_segs(pix, &raw_segs, [s.color[0], s.color[1], s.color[2], 55], 1.0);
+        }
+        let segs = collect_screen_segs(&s.xs, vals_to_draw, x_min, x_max, &map_x, &my, pb.plot_w as usize);
+        draw_polyline_segs(pix, &segs, [s.color[0], s.color[1], s.color[2], alpha], lw);
+        let n_pts: usize = segs.iter().map(|g| g.len()).sum();
+        if n_pts <= 25 {
+            for seg in &segs {
+                for &(px, py) in seg {
+                    fill_rect(pix, px - 2.2, py - 2.2, 4.4, 4.4, [s.color[0], s.color[1], s.color[2], alpha]);
+                }
             }
-        } else {
-            let pts = collect_screen_pts(&s.xs, &s.raw, x_min, x_max, &map_x, &my, pb.plot_w as usize);
-            draw_polyline(pix, &pts, [s.color[0], s.color[1], s.color[2], 240], 1.5);
-            if let Some((py, val)) = last_valid_in_range(&s.xs, &s.raw, x_min, x_max, &my) {
-                badges.push((py, fmt_num(val), s.color));
+        }
+        if let Some((lx, py, val)) = last_valid_in_range(&s.xs, vals_to_draw, x_min, x_max, &my) {
+            let val_s = if delta_mode { fmt_signed(val) } else { fmt_num(val) };
+            let txt = if compare { format!("{} {}", short_lbl(&s.short_key, 8), val_s) } else { val_s };
+            let ex = map_x(lx);
+            if ex < pb.plot_x + pb.plot_w - 6.0 {
+                fill_rect(pix, ex - 2.5, py - 2.5, 5.0, 5.0, [s.color[0], s.color[1], s.color[2], 255]);
             }
+            badges.push((py, txt, s.color));
         }
     }
 
     let badge_w = draw_right_badges(pix, fc, pb, badges);
     let legend: Vec<(&str, [u8; 3])> = series.iter().map(|s| (s.label.as_str(), s.color)).collect();
-    let sc_tag = if has_y2 && panel.y_scale != panel.y2_scale {
-        format!(" [{}|{}]", panel.y_scale.to_str(), panel.y2_scale.to_str())
-    } else if panel.y_scale != YScale::Linear {
-        format!(" [{}]", panel.y_scale.to_str())
+    let mut tags = String::new();
+    if delta_mode {
+        if let Some(ri) = ctx.delta_ref_idx { tags.push_str(&format!(" Δvs {}", run_keys[ri].0)); }
+    }
+    if y1_clipped > 0 {
+        tags.push_str(&format!(" ▲{y1_clipped}"));
+    }
+    let sc_tag = if has_y2 && eff_y_scale != eff_y2_scale {
+        format!(" [{}|{}]", eff_y_scale.to_str(), eff_y2_scale.to_str())
+    } else if eff_y_scale != YScale::Linear {
+        format!(" [{}]", eff_y_scale.to_str())
     } else {
         String::new()
     };
-    let hdr = format!("[{}] {}{sc_tag}", panel.id, panel.title);
+    let hdr = format!("[{}] {}{tags}{sc_tag}", panel.id, panel.title);
     draw_panel_header(pix, fc, pb, &hdr, &legend, badge_w);
 }
 
@@ -951,10 +1168,11 @@ fn render_scatter_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &Rende
         pts: Vec<(f64, f64, Option<f64>)>,
     }
     let mut groups = Vec::new();
-    let mut cidx = 0usize;
+    let mut uses_explicit_x = false;
     for (ti, tbl) in tables.iter().enumerate() {
-        for expr_str in &panel.y_exprs {
+        for (ei, expr_str) in panel.y_exprs.iter().enumerate() {
             let parts: Vec<&str> = expr_str.split(':').map(|s| s.trim()).collect();
+            if parts.len() >= 2 { uses_explicit_x = true; }
             let (xv, yv, cv) = match parts.len() {
                 1 => (
                     x_vecs[ti].clone(),
@@ -979,19 +1197,21 @@ fn render_scatter_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &Rende
                     pts.push((xv[i], yv[i], c));
                 }
             }
+            let col_idx = if tables.len() > 1 { ti } else { ei };
             groups.push(Pts {
                 label: if tables.len() > 1 { run_keys[ti].0.clone() } else { expr_str.clone() },
-                color: PALETTE[cidx % PALETTE.len()],
+                color: PALETTE[col_idx % PALETTE.len()],
                 pts,
             });
-            cidx += 1;
         }
     }
 
-    let (x_min, x_max) = spec.x_range.unwrap_or_else(|| {
+    // Do not let global spec.x_range hijack explicit `x:y` scatter panels
+    let eff_x_range = if uses_explicit_x { None } else { spec.x_range };
+    let (x_min, x_max) = eff_x_range.unwrap_or_else(|| {
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
         for g in &groups { for &(x, _, _) in &g.pts { lo = lo.min(x); hi = hi.max(x); } }
-        if lo.is_finite() && (hi - lo).abs() > 1e-12 { let p = (hi - lo) * 0.04; (lo - p, hi + p) } else { (0.0, 1.0) }
+        if lo.is_finite() && (hi - lo).abs() > 1e-12 { let p = (hi - lo) * 0.04; (lo - p, hi + p) } else if lo.is_finite() { (lo - 0.5, hi + 0.5) } else { (0.0, 1.0) }
     });
     let (y_lo, y_hi) = panel.y_range.map(|(a, b)| (panel.y_scale.map(a), panel.y_scale.map(b))).unwrap_or_else(|| {
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -1031,59 +1251,384 @@ fn render_scatter_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &Rende
 }
 
 fn render_hist_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCtx<'_>, panel: &PanelSpec, pb: &PanelBox) {
-    let (tables, x_vecs, spec) = (ctx.tables, ctx.x_vecs, ctx.spec);
-    let mut vals: Vec<f64> = Vec::new();
+    let (tables, run_keys, x_vecs, spec) = (ctx.tables, ctx.run_keys, ctx.x_vecs, ctx.spec);
+    let mut per_run: Vec<(String, [u8; 3], Vec<f64>)> = Vec::new();
+    let mut all_vals: Vec<f64> = Vec::new();
     for (ti, tbl) in tables.iter().enumerate() {
+        let mut rvals = Vec::new();
         for expr_str in &panel.y_exprs {
-            let Ok(v) = parse_expr(expr_str).and_then(|a| eval_expr(&a, tbl)) else { continue };
+            let Ok(mut v) = parse_expr(expr_str).and_then(|a| eval_expr(&a, tbl)) else { continue };
+            mask_zeros_inplace(&mut v, spec.mask_zero);
             for (i, &y) in v.iter().enumerate() {
                 if !y.is_finite() { continue; }
                 if let Some((xl, xh)) = spec.x_range {
                     let x = x_vecs[ti].get(i).copied().unwrap_or(f64::NAN);
                     if !x.is_finite() || x < xl || x > xh { continue; }
                 }
-                vals.push(y);
+                rvals.push(y);
+                all_vals.push(y);
+            }
+        }
+        if !rvals.is_empty() {
+            per_run.push((run_keys[ti].0.clone(), PALETTE[ti % PALETTE.len()], rvals));
+        }
+    }
+    if all_vals.is_empty() {
+        draw_no_data_panel(pix, fc, pb, &panel.id, &panel.title);
+        return;
+    }
+    all_vals.sort_by(|a, b| a.total_cmp(b));
+    let (v_min, v_max, overflow) = if let Some((lo, hi)) = panel.y_range {
+        (lo, hi, all_vals.iter().filter(|&&v| v < lo || v > hi).count())
+    } else if let Some((plo, phi)) = spec.y_clip {
+        let li = (((all_vals.len() - 1) as f64) * (plo / 100.0).clamp(0.0, 0.49)).round() as usize;
+        let hi = (((all_vals.len() - 1) as f64) * (phi / 100.0).clamp(0.51, 1.0)).round() as usize;
+        let (lo, hi_v) = (all_vals[li], all_vals[hi]);
+        (lo, hi_v, all_vals.iter().filter(|&&v| v < lo || v > hi_v).count())
+    } else {
+        (all_vals[0], *all_vals.last().unwrap(), 0)
+    };
+    let span = (v_max - v_min).max(1e-12);
+    let n_bins = 28usize;
+    let mut run_counts: Vec<Vec<u32>> = Vec::with_capacity(per_run.len());
+    let mut max_c = 1u32;
+    for (_, _, rvals) in &per_run {
+        let mut counts = vec![0u32; n_bins];
+        for &v in rvals {
+            if v < v_min || v > v_max { continue; }
+            let b = (((v - v_min) / span) * n_bins as f64).floor() as isize;
+            let bi = b.clamp(0, (n_bins - 1) as isize) as usize;
+            counts[bi] += 1;
+            if counts[bi] > max_c { max_c = counts[bi]; }
+        }
+        run_counts.push(counts);
+    }
+    draw_axes_grid(pix, fc, pb, v_min, v_max, (0.0, max_c as f64 * 1.08, YScale::Linear), None);
+
+    let bw = pb.plot_w / n_bins as f32;
+    let alpha = if per_run.len() > 1 { 95 } else { 195 };
+    for ((_, col, _), counts) in per_run.iter().zip(run_counts.iter()) {
+        for (bi, &cnt) in counts.iter().enumerate() {
+            if cnt == 0 { continue; }
+            let bh = (cnt as f64 / (max_c as f64 * 1.08)) as f32 * pb.plot_h;
+            let bx = pb.plot_x + bi as f32 * bw + 0.5;
+            let by = pb.plot_y + pb.plot_h - bh;
+            fill_rect(pix, bx, by, (bw - 1.0).max(1.0), bh, [col[0], col[1], col[2], alpha]);
+            if per_run.len() > 1 {
+                hline_fast(pix, bx, bx + (bw - 1.0).max(1.0), by, [col[0], col[1], col[2], 235]);
             }
         }
     }
-    if vals.is_empty() {
-        let hdr = format!("[{}] {}", panel.id, panel.title);
-        draw_panel_header(pix, fc, pb, &hdr, &[], 0.0);
-        return;
-    }
-    vals.sort_by(|a, b| a.total_cmp(b));
-    let (v_min, v_max) = panel.y_range.unwrap_or((vals[0], *vals.last().unwrap()));
-    let span = (v_max - v_min).max(1e-12);
-    let n_bins = 28usize;
-    let mut counts = vec![0u32; n_bins];
-    for &v in &vals {
-        let b = (((v - v_min) / span) * n_bins as f64).floor() as isize;
-        counts[b.clamp(0, (n_bins - 1) as isize) as usize] += 1;
-    }
-    let max_c = (*counts.iter().max().unwrap_or(&1)).max(1) as f64;
-    draw_axes_grid(pix, fc, pb, v_min, v_max, (0.0, max_c * 1.08, YScale::Linear), None);
 
-    let bw = pb.plot_w / n_bins as f32;
-    let col = PALETTE[0];
-    for (bi, &cnt) in counts.iter().enumerate() {
-        if cnt == 0 { continue; }
-        let bh = (cnt as f64 / (max_c * 1.08)) as f32 * pb.plot_h;
-        let bx = pb.plot_x + bi as f32 * bw + 0.5;
-        let by = pb.plot_y + pb.plot_h - bh;
-        fill_rect(pix, bx, by, (bw - 1.0).max(1.0), bh, [col[0], col[1], col[2], 195]);
-    }
-
-    // Vertical mean & p95 markers
-    let mean = vals.iter().sum::<f64>() / vals.len() as f64;
-    let p95 = vals[((vals.len() as f64 * 0.95) as usize).min(vals.len() - 1)];
+    let mean = all_vals.iter().sum::<f64>() / all_vals.len() as f64;
+    let p95 = all_vals[((all_vals.len() as f64 * 0.95) as usize).min(all_vals.len() - 1)];
     for (v, c) in [(mean, [255, 209, 102, 230]), (p95, [247, 37, 133, 230])] {
         let sx = pb.plot_x + (((v - v_min) / span).clamp(0.0, 1.0) as f32) * pb.plot_w;
         draw_vdashed(pix, sx, pb.plot_y, pb.plot_y + pb.plot_h, c, 1.3);
     }
-    let stats = format!("μ={} p95={}", fmt_num(mean), fmt_num(p95));
+    let stats = if overflow > 0 {
+        format!("μ={} p95={} ▲{overflow}", fmt_num(mean), fmt_num(p95))
+    } else {
+        format!("μ={} p95={}", fmt_num(mean), fmt_num(p95))
+    };
     let badge_w = draw_right_badges(pix, fc, pb, vec![(pb.plot_y + 18.0, stats, PALETTE[4])]);
+    let leg: Vec<(&str, [u8; 3])> = per_run.iter().map(|(k, c, _)| (k.as_str(), *c)).collect();
     let hdr = format!("[{}] {}", panel.id, panel.title);
-    draw_panel_header(pix, fc, pb, &hdr, &[], badge_w);
+    draw_panel_header(pix, fc, pb, &hdr, &leg, badge_w);
+}
+
+fn last_valid_val(xs: &[f64], ys: &[f64], x_range: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    let mut best: Option<(f64, f64)> = None;
+    for (&x, &y) in xs.iter().zip(ys.iter()) {
+        if !x.is_finite() || !y.is_finite() { continue; }
+        if let Some((xl, xh)) = x_range {
+            if x < xl || x > xh { continue; }
+        }
+        if best.is_none_or(|(bx, _)| x >= bx) {
+            best = Some((x, y));
+        }
+    }
+    best
+}
+
+fn render_bar_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCtx<'_>, panel: &PanelSpec, pb: &PanelBox) {
+    let (tables, run_keys, x_vecs, spec) = (ctx.tables, ctx.run_keys, ctx.x_vecs, ctx.spec);
+    let Some(expr_str) = panel.y_exprs.first() else {
+        draw_no_data_panel(pix, fc, pb, &panel.id, &panel.title);
+        return;
+    };
+    let (_, clean_expr) = split_alias_expr(expr_str);
+    let delta_mode = ctx.delta_ref_idx.is_some();
+
+    let ref_val: Option<f64> = ctx.delta_ref_idx.and_then(|ri| {
+        let (rx, mut ry) = eval_series_xy(clean_expr, &tables[ri], &x_vecs[ri])?;
+        mask_zeros_inplace(&mut ry, spec.mask_zero);
+        last_valid_val(&rx, &ry, spec.x_range).map(|(_, v)| v)
+    });
+
+    let mut rows: Vec<(String, f64, f64, [u8; 3], bool)> = Vec::new();
+    for (ti, tbl) in tables.iter().enumerate() {
+        let Some((xs, mut ys)) = eval_series_xy(clean_expr, tbl, &x_vecs[ti]) else { continue };
+        mask_zeros_inplace(&mut ys, spec.mask_zero);
+        let Some((lx, raw_v)) = last_valid_val(&xs, &ys, spec.x_range) else { continue };
+        let val = if let Some(rv) = ref_val { raw_v - rv } else { raw_v };
+        rows.push((run_keys[ti].0.clone(), lx, val, PALETTE[ti % PALETTE.len()], ctx.delta_ref_idx == Some(ti)));
+    }
+    if rows.is_empty() {
+        draw_no_data_panel(pix, fc, pb, &panel.id, &panel.title);
+        return;
+    }
+    rows.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+    let (mut lo, mut hi) = if let Some((a, b)) = panel.y_range {
+        (a, b)
+    } else {
+        let v0 = rows[0].2;
+        let v1 = rows.last().unwrap().2;
+        (v0.min(0.0), v1.max(0.0))
+    };
+    if (hi - lo).abs() < 1e-12 { lo -= 0.5; hi += 0.5; }
+    let pad_span = (hi - lo) * 0.08;
+    if lo < 0.0 { lo -= pad_span; }
+    hi += pad_span;
+
+    let top = pb.plot_y + 20.0;
+    let avail_h = (pb.plot_h - 24.0).max(20.0);
+    let label_w = 56.0_f32.min(pb.plot_w * 0.28);
+    let val_w = 52.0_f32;
+    let bar_x0 = pb.plot_x + label_w;
+    let bar_w = (pb.plot_w - label_w - val_w).max(30.0);
+    let row_h = (avail_h / rows.len() as f32).max(9.0);
+    let zero_frac = ((0.0 - lo) / (hi - lo).max(1e-12)).clamp(0.0, 1.0) as f32;
+    let zero_x = bar_x0 + zero_frac * bar_w;
+
+    for f in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+        vline_fast(pix, bar_x0 + f * bar_w, top, top + avail_h, GRID);
+    }
+    vline_fast(pix, zero_x, top, top + avail_h, [255, 224, 130, 170]);
+
+    let sz = (row_h * 0.72).clamp(8.5, 11.0);
+    for (i, (key, _lx, val, col, is_ref)) in rows.iter().enumerate() {
+        let ry = top + i as f32 * row_h;
+        let bh = (row_h - 2.5).max(4.0);
+        let by = ry + (row_h - bh) * 0.5;
+        let k_s = short_lbl(key, 9);
+        let kw = fc.measure(&k_s, sz);
+        fc.draw(
+            pix,
+            &k_s,
+            (bar_x0 - kw - 4.0).max(pb.px + 2.0),
+            by + (bh - sz) * 0.5 - 1.0,
+            sz,
+            if *is_ref { [255, 224, 130, 255] } else { TEXT_DIM },
+        );
+
+        let vf = ((val - lo) / (hi - lo).max(1e-12)).clamp(0.0, 1.0) as f32;
+        let vx = bar_x0 + vf * bar_w;
+        let bx = vx.min(zero_x);
+        let bw = (vx - zero_x).abs().max(1.5);
+        let bar_col = if delta_mode {
+            if *is_ref { [255, 224, 130] } else if *val < 0.0 { [46, 196, 182] } else { [255, 107, 107] }
+        } else {
+            *col
+        };
+        fill_rect(pix, bx, by, bw, bh, [bar_col[0], bar_col[1], bar_col[2], 215]);
+        if *is_ref {
+            stroke_rect(pix, bx, by, bw, bh, [255, 224, 130, 255]);
+        }
+
+        let vs = if delta_mode { fmt_signed(*val) } else { fmt_num(*val) };
+        fc.draw(pix, &vs, bar_x0 + bar_w + 4.0, by + (bh - sz) * 0.5 - 1.0, sz, [bar_col[0], bar_col[1], bar_col[2], 255]);
+    }
+    let tag = match ctx.delta_ref_idx {
+        Some(ri) => format!(" Δvs {}", run_keys[ri].0),
+        None => String::new(),
+    };
+    let hdr = format!("[{}] {}{tag} [bar]", panel.id, panel.title);
+    draw_panel_header(pix, fc, pb, &hdr, &[], 0.0);
+}
+
+fn render_heatmap_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCtx<'_>, panel: &PanelSpec, pb: &PanelBox) {
+    let (tables, run_keys, x_vecs, spec) = (ctx.tables, ctx.run_keys, ctx.x_vecs, ctx.spec);
+    let delta_mode = ctx.delta_ref_idx.is_some();
+
+    // Mode A: multiple comma-separated expressions -> rows = runs, cols = metrics (last valid in x_range)
+    // Mode B: single expression -> rows = runs, cols = sorted union of X steps (up to 10)
+    let mut col_labels: Vec<String>;
+    let mut matrix: Vec<Vec<f64>> = vec![Vec::new(); tables.len()];
+
+    if panel.y_exprs.is_empty() {
+        draw_no_data_panel(pix, fc, pb, &panel.id, &panel.title);
+        return;
+    }
+    if panel.y_exprs.len() >= 2 {
+        let raw_lbls: Vec<String> = panel
+            .y_exprs
+            .iter()
+            .map(|e| {
+                let (al, cl) = split_alias_expr(e);
+                al.unwrap_or(cl).to_string()
+            })
+            .collect();
+        col_labels = strip_common_affixes(&raw_lbls);
+        for (ei, expr_str) in panel.y_exprs.iter().enumerate() {
+            let (_, clean_expr) = split_alias_expr(expr_str);
+            let ref_v = ctx.delta_ref_idx.and_then(|ri| {
+                let (rx, mut ry) = eval_series_xy(clean_expr, &tables[ri], &x_vecs[ri])?;
+                mask_zeros_inplace(&mut ry, spec.mask_zero);
+                last_valid_val(&rx, &ry, spec.x_range).map(|(_, v)| v)
+            });
+            for (ti, tbl) in tables.iter().enumerate() {
+                let val = eval_series_xy(clean_expr, tbl, &x_vecs[ti])
+                    .and_then(|(xs, mut ys)| {
+                        mask_zeros_inplace(&mut ys, spec.mask_zero);
+                        last_valid_val(&xs, &ys, spec.x_range).map(|(_, v)| v)
+                    })
+                    .map(|v| if let Some(rv) = ref_v { v - rv } else { v })
+                    .unwrap_or(f64::NAN);
+                matrix[ti].push(val);
+            }
+            if col_labels[ei].chars().count() > 8 {
+                col_labels[ei] = short_lbl(&col_labels[ei], 8);
+            }
+        }
+    } else {
+        let (_, clean_expr) = split_alias_expr(&panel.y_exprs[0]);
+        let mut all_x: Vec<i64> = Vec::new();
+        let mut per_tbl: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
+        for (ti, tbl) in tables.iter().enumerate() {
+            let (xs, mut ys) = eval_series_xy(clean_expr, tbl, &x_vecs[ti]).unwrap_or_default();
+            mask_zeros_inplace(&mut ys, spec.mask_zero);
+            for (&x, &y) in xs.iter().zip(ys.iter()) {
+                if !x.is_finite() || !y.is_finite() { continue; }
+                if let Some((xl, xh)) = spec.x_range {
+                    if x < xl || x > xh { continue; }
+                }
+                all_x.push(x.round() as i64);
+            }
+            per_tbl.push((xs, ys));
+        }
+        all_x.sort();
+        all_x.dedup();
+        if all_x.len() > 10 {
+            let step = (all_x.len() - 1) as f64 / 9.0;
+            all_x = (0..10).map(|i| all_x[(i as f64 * step).round() as usize]).collect();
+            all_x.dedup();
+        }
+        col_labels = all_x.iter().map(|&x| fmt_num(x as f64)).collect();
+        let ref_xy = ctx.delta_ref_idx.map(|ri| per_tbl[ri].clone());
+        for (ti, (xs, ys)) in per_tbl.iter().enumerate() {
+            for &tx in &all_x {
+                let v = interp_at(xs, ys, tx as f64);
+                let out_v = if let Some((rxs, rys)) = ref_xy.as_ref() {
+                    let rv = interp_at(rxs, rys, tx as f64);
+                    if v.is_finite() && rv.is_finite() { v - rv } else { f64::NAN }
+                } else {
+                    v
+                };
+                matrix[ti].push(out_v);
+            }
+        }
+    }
+
+    let mut vals: Vec<f64> = matrix.iter().flat_map(|r| r.iter().copied()).filter(|v| v.is_finite()).collect();
+    if vals.is_empty() || col_labels.is_empty() {
+        draw_no_data_panel(pix, fc, pb, &panel.id, &panel.title);
+        return;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let (v_lo, v_hi) = if let Some((a, b)) = panel.y_range {
+        (a, b)
+    } else if delta_mode {
+        let m = vals[0].abs().max(vals.last().unwrap().abs()).max(1e-9);
+        (-m, m)
+    } else if let Some((plo, phi)) = spec.y_clip {
+        let li = (((vals.len() - 1) as f64) * (plo / 100.0).clamp(0.0, 0.49)).round() as usize;
+        let hi = (((vals.len() - 1) as f64) * (phi / 100.0).clamp(0.51, 1.0)).round() as usize;
+        (vals[li], vals[hi])
+    } else {
+        (vals[0], *vals.last().unwrap())
+    };
+
+    let n_rows = tables.len();
+    let n_cols = col_labels.len();
+    let top = pb.plot_y + 22.0;
+    let bot_lbl_h = 15.0_f32;
+    let label_w = 56.0_f32.min(pb.plot_w * 0.25);
+    let grid_x = pb.plot_x + label_w;
+    let grid_w = (pb.plot_w - label_w - 4.0).max(32.0);
+    let grid_h = (pb.plot_h - 24.0 - bot_lbl_h).max(24.0);
+    let cw = grid_w / n_cols as f32;
+    let ch = grid_h / n_rows as f32;
+    let sz_r = (ch * 0.65).clamp(8.0, 10.5);
+    let sz_c = (cw * 0.22).clamp(8.0, 10.0);
+
+    for (ri, row) in matrix.iter().enumerate() {
+        let y = top + ri as f32 * ch;
+        let is_ref = ctx.delta_ref_idx == Some(ri);
+        let rk = short_lbl(&run_keys[ri].0, 8);
+        let kw = fc.measure(&rk, sz_r);
+        fc.draw(pix, &rk, (grid_x - kw - 4.0).max(pb.px + 2.0), y + (ch - sz_r) * 0.5 - 1.0, sz_r, if is_ref { [255, 224, 130, 255] } else { TEXT_DIM });
+        for (ci, &v) in row.iter().enumerate() {
+            let x = grid_x + ci as f32 * cw;
+            if !v.is_finite() {
+                fill_rect(pix, x + 0.5, y + 0.5, (cw - 1.0).max(1.0), (ch - 1.0).max(1.0), [30, 32, 42, 255]);
+                continue;
+            }
+            let t = ((v - v_lo) / (v_hi - v_lo).max(1e-12)).clamp(0.0, 1.0);
+            let rgb = if delta_mode { diverging_color(t) } else { heat_color(t) };
+            fill_rect(pix, x + 0.5, y + 0.5, (cw - 1.0).max(1.0), (ch - 1.0).max(1.0), [rgb[0], rgb[1], rgb[2], 240]);
+            if cw >= 32.0 && ch >= 12.0 {
+                let txt = if delta_mode { fmt_signed(v) } else { fmt_num(v) };
+                let tsz = (ch * 0.52).clamp(7.5, 9.5);
+                let tw = fc.measure(&txt, tsz);
+                if tw + 2.0 <= cw {
+                    let lum = 0.299 * rgb[0] as f32 + 0.587 * rgb[1] as f32 + 0.114 * rgb[2] as f32;
+                    let fg = if lum > 145.0 { [15, 17, 22, 255] } else { [245, 248, 255, 255] };
+                    fc.draw(pix, &txt, x + (cw - tw) * 0.5, y + (ch - tsz) * 0.5 - 1.0, tsz, fg);
+                }
+            }
+        }
+    }
+    for (ci, cl) in col_labels.iter().enumerate() {
+        let x = grid_x + ci as f32 * cw;
+        let tw = fc.measure(cl, sz_c);
+        fc.draw(pix, cl, x + (cw - tw) * 0.5, top + grid_h + 2.0, sz_c, TEXT_DIM);
+    }
+    let tag = match ctx.delta_ref_idx {
+        Some(ri) => format!(" Δvs {}", run_keys[ri].0),
+        None => String::new(),
+    };
+    let hdr = format!("[{}] {}{tag} [heat {}-{}]", panel.id, panel.title, fmt_num(v_lo), fmt_num(v_hi));
+    draw_panel_header(pix, fc, pb, &hdr, &[], 0.0);
+}
+
+fn heat_color(t: f64) -> [u8; 3] {
+    // Deep indigo -> teal -> gold (perceptually crisp sequential ramp)
+    let (a, b, f) = if t < 0.5 {
+        ([34, 40, 86], [38, 166, 154], t * 2.0)
+    } else {
+        ([38, 166, 154], [255, 209, 102], (t - 0.5) * 2.0)
+    };
+    [
+        (a[0] as f64 + (b[0] as f64 - a[0] as f64) * f) as u8,
+        (a[1] as f64 + (b[1] as f64 - a[1] as f64) * f) as u8,
+        (a[2] as f64 + (b[2] as f64 - a[2] as f64) * f) as u8,
+    ]
+}
+
+fn diverging_color(t: f64) -> [u8; 3] {
+    // Teal (negative / lower) -> slate (0) -> coral (positive / higher)
+    let (a, b, f) = if t < 0.5 {
+        ([46, 196, 182], [35, 39, 52], t * 2.0)
+    } else {
+        ([35, 39, 52], [255, 107, 107], (t - 0.5) * 2.0)
+    };
+    [
+        (a[0] as f64 + (b[0] as f64 - a[0] as f64) * f) as u8,
+        (a[1] as f64 + (b[1] as f64 - a[1] as f64) * f) as u8,
+        (a[2] as f64 + (b[2] as f64 - a[2] as f64) * f) as u8,
+    ]
 }
 
 fn draw_axes_grid(
@@ -1431,7 +1976,7 @@ fn short_lbl(s: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-fn collect_screen_pts(
+fn collect_screen_segs(
     xs: &[f64],
     ys: &[f64],
     x_min: f64,
@@ -1439,40 +1984,83 @@ fn collect_screen_pts(
     map_x: &dyn Fn(f64) -> f32,
     map_y: &dyn Fn(f64) -> Option<f32>,
     plot_w: usize,
-) -> Vec<(f32, f32)> {
-    let mut raw = Vec::new();
+) -> Vec<Vec<(f32, f32)>> {
+    let mut segs: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut cur: Vec<(f32, f32)> = Vec::new();
     for i in 0..xs.len().min(ys.len()) {
         let (x, y) = (xs[i], ys[i]);
-        if !x.is_finite() || !y.is_finite() || x < x_min || x > x_max { continue; }
-        if let Some(py) = map_y(y) { raw.push((map_x(x), py)); }
-    }
-    if raw.len() <= plot_w.max(64) * 2 { return raw; }
-    let mut out = Vec::with_capacity(plot_w * 2);
-    let mut i = 0;
-    while i < raw.len() {
-        let col = raw[i].0.floor() as i32;
-        let (first, mut ymin, mut ymax, mut last) = (raw[i], raw[i], raw[i], raw[i]);
-        i += 1;
-        while i < raw.len() && raw[i].0.floor() as i32 == col {
-            let p = raw[i];
-            if p.1 < ymin.1 { ymin = p; }
-            if p.1 > ymax.1 { ymax = p; }
-            last = p;
-            i += 1;
+        if !x.is_finite() || x < x_min || x > x_max { continue; }
+        if !y.is_finite() {
+            if !cur.is_empty() { segs.push(std::mem::take(&mut cur)); }
+            continue;
         }
-        out.push(first);
-        if (ymin.1 - first.1).abs() > 0.5 { out.push(ymin); }
-        if (ymax.1 - ymin.1).abs() > 0.5 { out.push(ymax); }
-        if (last.1 - ymax.1).abs() > 0.5 { out.push(last); }
+        if let Some(py) = map_y(y) {
+            cur.push((map_x(x), py));
+        } else if !cur.is_empty() {
+            segs.push(std::mem::take(&mut cur));
+        }
     }
-    out
+    if !cur.is_empty() { segs.push(cur); }
+    let cap = plot_w.max(64) * 2;
+    for seg in &mut segs {
+        if seg.len() <= cap { continue; }
+        let mut out = Vec::with_capacity(cap);
+        let mut i = 0;
+        while i < seg.len() {
+            let col = seg[i].0.floor() as i32;
+            let (first, mut ymin, mut ymax, mut last) = (seg[i], seg[i], seg[i], seg[i]);
+            i += 1;
+            while i < seg.len() && seg[i].0.floor() as i32 == col {
+                let p = seg[i];
+                if p.1 < ymin.1 { ymin = p; }
+                if p.1 > ymax.1 { ymax = p; }
+                last = p;
+                i += 1;
+            }
+            out.push(first);
+            if (ymin.1 - first.1).abs() > 0.5 { out.push(ymin); }
+            if (ymax.1 - ymin.1).abs() > 0.5 { out.push(ymax); }
+            if (last.1 - ymax.1).abs() > 0.5 { out.push(last); }
+        }
+        *seg = out;
+    }
+    segs
 }
 
-fn last_valid_in_range(xs: &[f64], ys: &[f64], x_min: f64, x_max: f64, map_y: &dyn Fn(f64) -> Option<f32>) -> Option<(f32, f64)> {
+fn draw_polyline_segs(pix: &mut PixmapMut<'_>, segs: &[Vec<(f32, f32)>], rgba: [u8; 4], width: f32) {
+    for seg in segs {
+        draw_polyline(pix, seg, rgba, width);
+    }
+}
+
+fn draw_no_data_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, pb: &PanelBox, id: &str, title: &str) {
+    let hdr = format!("[{id}] {title}");
+    draw_panel_header(pix, fc, pb, &hdr, &[], 0.0);
+    let msg = "NO DATA (missing / all-null / masked)";
+    let tw = fc.measure(msg, 12.0);
+    let mx = pb.plot_x + (pb.plot_w - tw) * 0.5;
+    let my = pb.plot_y + pb.plot_h * 0.5 - 6.0;
+    fill_rect(pix, mx - 8.0, my - 4.0, tw + 16.0, 20.0, [48, 28, 34, 230]);
+    stroke_rect(pix, mx - 8.0, my - 4.0, tw + 16.0, 20.0, [255, 107, 107, 200]);
+    fc.draw(pix, msg, mx, my, 12.0, [255, 160, 160, 255]);
+}
+
+fn draw_hdashed(pix: &mut PixmapMut<'_>, x0: f32, x1: f32, y: f32, rgba: [u8; 4], width: f32) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y);
+    pb.line_to(x1, y);
+    let Some(path) = pb.finish() else { return };
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+    let stroke = Stroke { width, dash: StrokeDash::new(vec![5.0, 3.0], 0.0), ..Stroke::default() };
+    pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
+fn last_valid_in_range(xs: &[f64], ys: &[f64], x_min: f64, x_max: f64, map_y: &dyn Fn(f64) -> Option<f32>) -> Option<(f64, f32, f64)> {
     for i in (0..xs.len().min(ys.len())).rev() {
         let (x, y) = (xs[i], ys[i]);
         if x.is_finite() && y.is_finite() && x >= x_min && x <= x_max {
-            if let Some(py) = map_y(y) { return Some((py, y)); }
+            if let Some(py) = map_y(y) { return Some((x, py, y)); }
         }
     }
     None
@@ -1813,5 +2401,62 @@ panels[2]{id,kind,title,y,y2,yrange,y2range,scale}:
         let mut spec_none = RenderSpec::parse_toon(toon_none).unwrap();
         let err = prune_empty_panels(&[tbl], &mut spec_none).unwrap_err();
         assert!(err.contains("--prune-empty"));
+    }
+
+    #[test]
+    fn interp_at_interpolates_and_refuses_extrapolation() {
+        let xs = [0.0, 10.0, 20.0];
+        let ys = [1.0, 3.0, 7.0];
+        assert!((interp_at(&xs, &ys, 5.0) - 2.0).abs() < 1e-9);
+        assert!((interp_at(&xs, &ys, 15.0) - 5.0).abs() < 1e-9);
+        assert!((interp_at(&xs, &ys, 0.0) - 1.0).abs() < 1e-9);
+        assert!(interp_at(&xs, &ys, -1.0).is_nan());
+        assert!(interp_at(&xs, &ys, 25.0).is_nan());
+    }
+
+    #[test]
+    fn mask_zeros_replaces_exact_sentinel_only() {
+        let mut ys = [0.0, 0.001, -0.0, 2.5, f64::NAN];
+        mask_zeros_inplace(&mut ys, true);
+        assert!(ys[0].is_nan());
+        assert!((ys[1] - 0.001).abs() < 1e-12);
+        assert!(ys[2].is_nan());
+        assert!((ys[3] - 2.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn collect_screen_segs_splits_on_nan_and_log_gaps() {
+        let xs = [0.0, 1.0, 2.0, 3.0, 4.0];
+        let ys = [1.0, 2.0, f64::NAN, 4.0, 5.0];
+        let segs = collect_screen_segs(&xs, &ys, 0.0, 4.0, &|x| x as f32, &|y| Some(y as f32), 100);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].len(), 2);
+        assert_eq!(segs[1].len(), 2);
+    }
+
+    #[test]
+    fn prune_empty_respects_mask_zero_delta_vs_bar_and_heatmap() {
+        let jsonl = "\
+{\"step\": 1, \"zeros\": 0.0, \"neg\": -0.5, \"val\": 2.0}\n\
+{\"step\": 2, \"zeros\": 0.0, \"neg\": -0.2, \"val\": 3.0}\n";
+        let tbl = Table::parse_jsonl("r", jsonl, Path::new(".")).unwrap();
+        let toon_src = "\
+mask_zero: true
+delta_vs: r
+x: step
+panels[4]{id,kind,title,y,y2,yrange,y2range,scale}:
+  p_zero,line,AllZero,zeros,,,,lin
+  p_neg,line,NegDelta,neg,,,,log
+  p_bar,bar,BarVal,val,,,,lin
+  p_heat,heatmap,HeatVal,\"val,zeros\",,,,lin
+";
+        let mut spec = RenderSpec::parse_toon(toon_src).unwrap();
+        let rep = prune_empty_panels(&[tbl], &mut spec).unwrap();
+        assert_eq!(rep.dropped_panels, 1);
+        assert_eq!(rep.kept_panels, 3);
+        let ids: Vec<&str> = spec.panels.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["p_neg", "p_bar", "p_heat"]);
+        let heat = spec.panels.iter().find(|p| p.id == "p_heat").unwrap();
+        assert_eq!(heat.y_exprs, vec!["val"]);
     }
 }

@@ -28,7 +28,11 @@ pub struct RenderSpec {
     pub x_range: Option<(f64, f64)>,
     pub smooth: SmoothMode,
     pub runs: Vec<String>,
+    pub labels: Vec<String>,
     pub overlay: bool,
+    pub delta_vs: Option<String>,
+    pub mask_zero: bool,
+    pub y_clip: Option<(f64, f64)>,
     pub panels: Vec<PanelSpec>,
 }
 
@@ -43,7 +47,11 @@ impl Default for RenderSpec {
             x_range: None,
             smooth: SmoothMode::Off,
             runs: Vec::new(),
+            labels: Vec::new(),
             overlay: false,
+            delta_vs: None,
+            mask_zero: false,
+            y_clip: None,
             panels: Vec::new(),
         }
     }
@@ -113,7 +121,13 @@ impl RenderSpec {
                 "x_range" | "xrange" => spec.x_range = Some(parse_range(&val)?),
                 "smooth" => spec.smooth = SmoothMode::parse(&val)?,
                 "runs" => spec.runs = parse_csv_row(&val),
+                "labels" => spec.labels = parse_csv_row(&val),
                 "overlay" => spec.overlay = matches!(val.as_str(), "true" | "1" | "yes"),
+                "delta_vs" | "deltavs" => spec.delta_vs = Some(val),
+                "mask_zero" | "maskzero" | "drop_zero" => {
+                    spec.mask_zero = matches!(val.as_str(), "true" | "1" | "yes");
+                }
+                "y_clip" | "yclip" => spec.y_clip = Some(parse_range(&val)?),
                 _ => {}
             }
         }
@@ -137,6 +151,18 @@ impl RenderSpec {
         if let Some(b) = v.get("overlay").and_then(|x| x.as_bool()) { spec.overlay = b; }
         if let Some(arr) = v.get("runs").and_then(|x| x.as_array()) {
             spec.runs = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+        }
+        if let Some(arr) = v.get("labels").and_then(|x| x.as_array()) {
+            spec.labels = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+        }
+        if let Some(s) = v.get("delta_vs").and_then(|x| x.as_str()) {
+            spec.delta_vs = Some(s.into());
+        }
+        if let Some(b) = v.get("mask_zero").and_then(|x| x.as_bool()) {
+            spec.mask_zero = b;
+        }
+        if let Some(s) = v.get("y_clip").and_then(|x| x.as_str()) {
+            spec.y_clip = Some(parse_range(s)?);
         }
         if let Some(arr) = v.get("panels").and_then(|x| x.as_array()) {
             let cols = ["id", "kind", "title", "y", "y2", "yrange", "y2range", "scale"]
@@ -172,8 +198,21 @@ impl RenderSpec {
             let joined = self.runs.iter().map(|r| quote_if_needed(r)).collect::<Vec<_>>().join(",");
             out.push_str(&format!("runs: {joined}\n"));
         }
+        if !self.labels.is_empty() {
+            let joined = self.labels.iter().map(|r| quote_if_needed(r)).collect::<Vec<_>>().join(",");
+            out.push_str(&format!("labels: {joined}\n"));
+        }
         if self.overlay {
             out.push_str("overlay: true\n");
+        }
+        if let Some(dv) = &self.delta_vs {
+            out.push_str(&format!("delta_vs: {}\n", quote_if_needed(dv)));
+        }
+        if self.mask_zero {
+            out.push_str("mask_zero: true\n");
+        }
+        if let Some((lo, hi)) = self.y_clip {
+            out.push_str(&format!("y_clip: {lo}:{hi}\n"));
         }
         out.push_str(&format!(
             "panels[{}]{{id,kind,title,y,y2,yrange,y2range,scale}}:\n",
@@ -288,6 +327,7 @@ fn parse_csv_row(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_q = false;
+    let mut depth = 0i32;
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -299,7 +339,15 @@ fn parse_csv_row(line: &str) -> Vec<String> {
                     in_q = !in_q;
                 }
             }
-            ',' if !in_q => {
+            '(' if !in_q => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' if !in_q => {
+                depth = (depth - 1).max(0);
+                cur.push(c);
+            }
+            ',' if !in_q && depth == 0 => {
                 out.push(cur.trim().to_string());
                 cur.clear();
             }
@@ -351,5 +399,41 @@ panels[3]{id,kind,title,y,y2,yrange,y2range,scale}:
         assert_eq!(s2.panels.len(), 3);
         assert_eq!(s2.panels[1].y2_range, Some((0.0, 100.0)));
         assert_eq!(s2.panels[2].y2_scale, YScale::Log);
+    }
+
+    #[test]
+    fn toon_roundtrip_ext_fields_and_new_kinds() {
+        let src = "\
+title: Deep 24-arm
+labels: A1,A2,ctrl
+delta_vs: ctrl
+mask_zero: true
+y_clip: 2:98
+panels[2]{id,kind,title,y,y2,yrange,y2range,scale}:
+  val_b,bar,Val Rank,val_loss,,,,lin
+  blk_h,heatmap,Layer Delta,\"layer_0_delta,layer_1_delta,layer_2_delta\",,,,lin
+";
+        let s1 = RenderSpec::parse_toon(src).unwrap();
+        assert_eq!(s1.labels, vec!["A1", "A2", "ctrl"]);
+        assert_eq!(s1.delta_vs.as_deref(), Some("ctrl"));
+        assert!(s1.mask_zero);
+        assert_eq!(s1.y_clip, Some((2.0, 98.0)));
+        assert_eq!(s1.panels[0].kind, PanelKind::Bar);
+        assert_eq!(s1.panels[1].kind, PanelKind::Heatmap);
+        assert_eq!(s1.panels[1].y_exprs.len(), 3);
+        let s2 = RenderSpec::parse_toon(&s1.to_toon()).unwrap();
+        assert_eq!(s2.labels, s1.labels);
+        assert_eq!(s2.delta_vs, s1.delta_vs);
+        assert_eq!(s2.mask_zero, s1.mask_zero);
+        assert_eq!(s2.y_clip, s1.y_clip);
+        assert_eq!(s2.panels[0].kind, PanelKind::Bar);
+        assert_eq!(s2.panels[1].kind, PanelKind::Heatmap);
+    }
+
+    #[test]
+    fn csv_row_respects_paren_depth() {
+        let row = parse_csv_row("p0,line,Rate,rate(loss,step),,,lin");
+        assert_eq!(row.len(), 7);
+        assert_eq!(row[3], "rate(loss,step)");
     }
 }

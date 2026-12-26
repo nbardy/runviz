@@ -63,6 +63,9 @@ enum Cmd {
         title: Option<String>,
         labels: Vec<String>,
         prune_empty: bool,
+        delta_vs: Option<String>,
+        mask_zero: bool,
+        y_clip: Option<(f64, f64)>,
         filter: SetFilter,
     },
     Rank {
@@ -83,6 +86,9 @@ enum Cmd {
         add_y: Vec<String>,
         add_y2: Vec<String>,
         size: Option<(u32, u32)>,
+        delta_vs: Option<String>,
+        mask_zero: Option<bool>,
+        y_clip: Option<(f64, f64)>,
     },
     Summary {
         inputs: Vec<PathBuf>,
@@ -116,6 +122,9 @@ USAGE:
       --size <WxH>          Canvas pixels (default 1600x960)   --cols <N>   --title <text>
       --labels <a,b,c>      Optional short run keys for --overlay (otherwise auto-deduced + short hash ID)
       --prune-empty         Drop missing series/panels and auto-reflow grid rows & canvas height
+      --delta-vs <ref>      Plot arm(x) - ref(x) interpolated at matching X (ref = label or 0-based index)
+      --mask-zero           Treat exact 0.0 values as missing/NaN (cleans wrapped-bridge 0.0 sentinels)
+      --y-clip <lo:hi>      Percentile auto-envelope for Y bounds (e.g. 0:92 or 2:98) with clip badge
       -s, --sets <file>     Named run-sets .toon file (with --set <name>, --where <pred>, --by <expr>, --top <N>)
 
   runviz rank [runs_dir] [-s sets.toon --set <name>] [--where <pred>] [--by max(col)] [--top N] [--json]
@@ -153,6 +162,7 @@ fn parse_render(args: &[String]) -> Result<Cmd, String> {
     let mut filter = SetFilter::default();
     let mut y_scale = YScale::Linear;
     let mut prune_empty = false;
+    let (mut delta_vs, mut mask_zero, mut y_clip) = (None, false, None);
     let mut out = PathBuf::from("telemetry.webp");
     let mut i = 0;
     while i < args.len() {
@@ -182,6 +192,9 @@ fn parse_render(args: &[String]) -> Result<Cmd, String> {
                     .collect();
             }
             "--prune-empty" => prune_empty = true,
+            "--delta-vs" => { i += 1; delta_vs = Some(req(args, i, "--delta-vs")?.into()); }
+            "--mask-zero" | "--drop-zero" => mask_zero = true,
+            "--y-clip" => { i += 1; y_clip = Some(parse_range(req(args, i, "--y-clip")?)?); }
             "-h" | "--help" => usage(),
             f if f.starts_with('-') => return Err(format!("unknown flag '{f}'")),
             p => inputs.push(PathBuf::from(p)),
@@ -189,7 +202,8 @@ fn parse_render(args: &[String]) -> Result<Cmd, String> {
         i += 1;
     }
     Ok(Cmd::Render {
-        inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title, labels, prune_empty, filter,
+        inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title, labels,
+        prune_empty, delta_vs, mask_zero, y_clip, filter,
     })
 }
 
@@ -221,6 +235,7 @@ fn parse_zoom(args: &[String]) -> Result<Cmd, String> {
     let mut out = PathBuf::from(format!("zoom_{panel_id}.webp"));
     let (mut x_expr, mut x_range, mut y_range, mut y2_range, mut scale, mut smooth, mut size) =
         (None, None, None, None, None, None, None);
+    let (mut delta_vs, mut mask_zero, mut y_clip) = (None, None, None);
     let (mut add_y, mut add_y2) = (Vec::new(), Vec::new());
     let mut i = 2;
     while i < args.len() {
@@ -235,12 +250,19 @@ fn parse_zoom(args: &[String]) -> Result<Cmd, String> {
             "--add" => { i += 1; add_y.push(req(args, i, "--add")?.into()); }
             "--add-y2" => { i += 1; add_y2.push(req(args, i, "--add-y2")?.into()); }
             "--size" => { i += 1; size = Some(parse_size(req(args, i, "--size")?)?); }
+            "--delta-vs" => { i += 1; delta_vs = Some(req(args, i, "--delta-vs")?.into()); }
+            "--mask-zero" | "--drop-zero" => mask_zero = Some(true),
+            "--no-mask-zero" => mask_zero = Some(false),
+            "--y-clip" => { i += 1; y_clip = Some(parse_range(req(args, i, "--y-clip")?)?); }
             "-h" | "--help" => usage(),
             f => return Err(format!("unknown zoom flag '{f}'")),
         }
         i += 1;
     }
-    Ok(Cmd::Zoom { manifest, panel_id, out, x_expr, x_range, y_range, y2_range, scale, smooth, add_y, add_y2, size })
+    Ok(Cmd::Zoom {
+        manifest, panel_id, out, x_expr, x_range, y_range, y2_range, scale, smooth, add_y, add_y2, size,
+        delta_vs, mask_zero, y_clip,
+    })
 }
 
 fn parse_summary(args: &[String]) -> Result<Cmd, String> {
@@ -335,7 +357,8 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
             print_rank_table(&entries, &rank_expr, json)
         }
         Cmd::Render {
-            inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title, labels, prune_empty, filter,
+            inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title, labels,
+            prune_empty, delta_vs, mask_zero, y_clip, filter,
         } => {
             let mut spec = match config {
                 Some(cp) => RenderSpec::load(&cp)?,
@@ -348,6 +371,10 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
             if let Some((w, h)) = size { spec.width = w; spec.height = h; }
             if let Some(c) = cols { spec.cols = Some(c); }
             if let Some(t) = title { spec.title = Some(t); }
+            if let Some(dv) = delta_vs { spec.delta_vs = Some(dv); }
+            if mask_zero { spec.mask_zero = true; }
+            if let Some(yc) = y_clip { spec.y_clip = Some(yc); }
+            if !labels.is_empty() { spec.labels = labels.clone(); }
 
             let mut tables: Vec<Table> = if filter.is_active() {
                 let rd = if inputs.len() == 1 && inputs[0].is_dir() { Some(inputs[0].clone()) } else { None };
@@ -378,7 +405,7 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
                 };
                 load_tables(&run_paths, spec.overlay)?
             };
-            for (i, lbl) in labels.iter().enumerate() {
+            for (i, lbl) in spec.labels.iter().enumerate() {
                 if let Some(t) = tables.get_mut(i) {
                     t.name = lbl.clone();
                 }
@@ -427,7 +454,10 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
             );
             Ok(())
         }
-        Cmd::Zoom { manifest, panel_id, out, x_expr, x_range, y_range, y2_range, scale, smooth, add_y, add_y2, size } => {
+        Cmd::Zoom {
+            manifest, panel_id, out, x_expr, x_range, y_range, y2_range, scale, smooth, add_y, add_y2, size,
+            delta_vs, mask_zero, y_clip,
+        } => {
             let mut spec = RenderSpec::load(&manifest)?;
             let mut panel = spec
                 .panels
@@ -448,6 +478,9 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
                 panel.y2_scale = s2;
             }
             if let Some(sm) = smooth { spec.smooth = sm; }
+            if let Some(dv) = delta_vs { spec.delta_vs = Some(dv); }
+            if let Some(mz) = mask_zero { spec.mask_zero = mz; }
+            if let Some(yc) = y_clip { spec.y_clip = Some(yc); }
             panel.y_exprs.extend(add_y);
             panel.y2_exprs.extend(add_y2);
 
@@ -459,7 +492,12 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
             spec.panels = vec![panel];
 
             let run_paths: Vec<PathBuf> = spec.runs.iter().map(PathBuf::from).collect();
-            let tables = load_tables(&run_paths, spec.overlay)?;
+            let mut tables = load_tables(&run_paths, spec.overlay)?;
+            for (i, lbl) in spec.labels.iter().enumerate() {
+                if let Some(t) = tables.get_mut(i) {
+                    t.name = lbl.clone();
+                }
+            }
             render_spec(&tables, &spec, &out)?;
             let kb = fs::metadata(&out).map(|m| m.len() as f64 / 1024.0).unwrap_or(0.0);
             eprintln!("[runviz] zoomed [{}] -> {} ({:.1} KiB) in {:.1}ms", panel_id, out.display(), kb, t0.elapsed().as_secs_f64() * 1000.0);
