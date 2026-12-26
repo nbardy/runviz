@@ -75,8 +75,15 @@ runviz summary runs/exp2 --x epoch --metrics bpk,loss,logit_max_abs
 runviz gallery runs/exp2 --media sheet -o progression.webp
 
 # Layer activation & weight distributions over time (mmap-ring -> Rust histograms.jsonl)
-runviz hist runs/exp2 --mode histmap -o layer_histmap.webp       # 2D density + quantile ribbons + min/max outliers
-runviz hist runs/exp2 --mode ridgeline -o layer_ridgeline.webp   # overlapping early->late density slices
-runviz hist runs/exp2 --mode layerhist -o layer_snapshot.webp    # cross-layer snapshot matrix + health pills
-runviz hist runs/exp2 --layers "act/*,*attn*" --summary          # compact RMS/zero%/kurt/flag table
+runviz hist runs/exp2 --mode histmap -o layer_histmap.webp                  # 2D PDF + quantile ribbons + overflow callouts
+runviz hist runs/exp2 --mode ridgeline --scale symlog -o layer_ridge.webp   # exact Jacobian symlog PDF + collision-free ticks
+runviz hist runs/exp2 --mode layerhist -o layer_snapshot.webp               # scale-grouped snapshot matrix + calibrated flags
+runviz hist runs/exp2 --mode diffmap --sort drift --top 12 -o drift.webp    # Δp_t = p_t - p_0 + W1/σ0 EMD ranking
+runviz hist runs/exp2 --mode tail --sort crest --top 12 -o tail_ccdf.webp   # log-CCDF survival vs Gaussian & ReLU² theory
+runviz hist runs/exp2 --sort drift --summary                                # compact RMS / W1/σ / zero% / kurt / crest table
+
+# Singular-value / covariance-eigenvalue spectra over time (run.spec -> spectra.jsonl)
+runviz spec runs/exp2 --mode scree -o spec_scree.webp                       # log-log scree curves + k^-1 guide
+runviz spec runs/exp2 --mode specmap -o spec_map.webp                       # 2D spectrum evolution + eff_rank / stable_rank
+runviz spec runs/exp2 --summary
 ```

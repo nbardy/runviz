@@ -227,17 +227,35 @@ def _py_fallback_histogram(
             counts_arr, _ = np.histogram(in_rng, bins=bins, range=(lo, hi))
         counts = [int(c) for c in counts_arr]
 
+        max_abs = max(abs(min_v), abs(max_v))
+        crest = (max_abs / rms) if rms > 1e-9 else 0.0
+        lo_name = name.lower()
+        relu_like = (
+            any(k in lo_name for k in ("relu", "gelu2", "silu2"))
+            or (min_v >= -1e-6 and zero_frac >= 0.20 and skew > 1.8)
+        )
         flags: list[str] = []
         if nan_cnt > 0 or inf_cnt > 0:
             flags.append("NAN_INF")
         if zero_frac > 0.85:
             flags.append("DEAD")
-        if kurt > 25.0 or (rms > 1e-9 and max(abs(min_v), abs(max_v)) > 20.0 * rms):
-            flags.append("SPIKE")
         if std < 1e-5:
             flags.append("COLLAPSE")
-        if std > 1e-9 and abs(mean) > 3.0 * std:
-            flags.append("DRIFT")
+        if "logit" in lo_name:
+            if max_abs > 28.0 or kurt > 40.0:
+                flags.append("SPIKE")
+            if std > 1e-9 and abs(mean) > 4.5 * std:
+                flags.append("SHIFT")
+        elif relu_like:
+            if kurt > 120.0 or crest > 35.0:
+                flags.append("SPIKE")
+        else:
+            if kurt > 25.0 or crest > 15.0:
+                flags.append("SPIKE")
+            elif kurt > 10.0 or crest > 8.0:
+                flags.append("OUTLIER")
+            if std > 1e-9 and abs(mean) > 3.0 * std:
+                flags.append("DRIFT")
 
         return {
             "step": step, "wall_s": round(wall_s, 4), "name": name,
@@ -497,7 +515,8 @@ class _HistRingClient:
             if n == 0:
                 return False
             if n > max_elems:
-                stride = max(1, n // max_elems)
+                # Odd stride is coprime to all powers of 2 (e.g. d_model=2048), preventing channel aliasing!
+                stride = max(1, n // max_elems) | 1
                 t = t[::stride][:max_elems]
                 n = int(t.numel())
 
@@ -544,7 +563,7 @@ class _HistRingClient:
                 if n == 0:
                     return False
                 if n > max_elems:
-                    stride = max(1, n // max_elems)
+                    stride = max(1, n // max_elems) | 1
                     arr = arr[::stride][:max_elems]
                     n = int(arr.size)
                 if dtype == "bf16" and arr.dtype == np.uint16:
@@ -566,7 +585,7 @@ class _HistRingClient:
                 if n == 0:
                     return False
                 if n > max_elems:
-                    stride = max(1, n // max_elems)
+                    stride = max(1, n // max_elems) | 1
                     seq = seq[::stride][:max_elems]
                     n = len(seq)
                 raw_bytes = array.array("f", (float(x) for x in seq)).tobytes()
@@ -945,6 +964,90 @@ class Run:
             handles.append(mod.register_forward_hook(_make_hook(mname)))
 
         return ActivationHookGroup(handles, enabled)
+
+    def spec(
+        self,
+        name: str,
+        tensor: Any,
+        *,
+        step: int | None = None,
+        kind: str = "auto",
+        top_k: int = 128,
+        max_rows: int = 2048,
+    ) -> bool:
+        """Async singular-value / covariance-eigenvalue spectrum logger -> `spectra.jsonl`.
+
+        - 2D weights (`kind="svd"` or 2D tensor): computes singular values.
+        - Activations (`kind="cov"` or `ndim >= 3` or `rows > 2*cols`): computes `sqrt(eigvalsh(H^T H / N))`.
+        - Precomputed 1D spectrum (`kind="values"` or `ndim == 1`): logs directly.
+        """
+        if self._closed:
+            return False
+        s = self.step if step is None else int(step)
+        wall_s = round(time.monotonic() - self.t0, 4)
+        top_k = max(4, min(512, int(top_k)))
+        vals: list[float] = []
+        used_kind = kind
+
+        if hasattr(tensor, "detach") and hasattr(tensor, "ndim"):
+            import torch
+
+            with torch.no_grad():
+                t = tensor.detach()
+                if t.ndim == 1 or kind == "values":
+                    sv = t.float().reshape(-1).abs()
+                    used_kind = "values"
+                else:
+                    mat = t.reshape(-1, t.shape[-1]).float()
+                    if mat.shape[0] > max_rows:
+                        stride = max(1, mat.shape[0] // max_rows) | 1
+                        mat = mat[::stride][:max_rows]
+                    if kind == "cov" or (kind == "auto" and (t.ndim >= 3 or mat.shape[0] > 2 * mat.shape[1])):
+                        mc = mat - mat.mean(dim=0, keepdim=True)
+                        gram = (mc.T @ mc) / max(1, mc.shape[0])
+                        eigs = torch.linalg.eigvalsh(gram).clamp_min(0.0)
+                        sv = torch.sqrt(eigs)
+                        used_kind = "cov"
+                    else:
+                        sv = torch.linalg.svdvals(mat)
+                        used_kind = "svd"
+                sv = torch.sort(sv, descending=True).values[:top_k]
+                vals = [float(x) for x in sv.cpu().tolist() if math.isfinite(float(x)) and float(x) >= 0.0]
+        else:
+            import numpy as np
+
+            arr = np.asarray(tensor, dtype=np.float64)
+            if arr.ndim == 1 or kind == "values":
+                sv_np = np.sort(np.abs(arr.reshape(-1)))[::-1][:top_k]
+                used_kind = "values"
+            else:
+                mat = arr.reshape(-1, arr.shape[-1])
+                if mat.shape[0] > max_rows:
+                    stride = max(1, mat.shape[0] // max_rows) | 1
+                    mat = mat[::stride][:max_rows]
+                if kind == "cov" or (kind == "auto" and (arr.ndim >= 3 or mat.shape[0] > 2 * mat.shape[1])):
+                    mc = mat - mat.mean(axis=0, keepdims=True)
+                    gram = (mc.T @ mc) / max(1, mc.shape[0])
+                    sv_np = np.sqrt(np.maximum(np.linalg.eigvalsh(gram), 0.0))[::-1][:top_k]
+                    used_kind = "cov"
+                else:
+                    sv_np = np.linalg.svd(mat, compute_uv=False)[:top_k]
+                    used_kind = "svd"
+            vals = [float(x) for x in sv_np if math.isfinite(float(x)) and float(x) >= 0.0]
+
+        if not vals:
+            return False
+        rec = {
+            "step": s,
+            "wall_s": wall_s,
+            "name": name,
+            "kind": used_kind,
+            "s": [round(v, 6) for v in vals],
+        }
+        spec_path = self.dir / "spectra.jsonl"
+        with spec_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        return True
 
     def media(self, name: str, path: str | Path, *, step: int | None = None, caption: str = "") -> None:
         rec: dict[str, Any] = {

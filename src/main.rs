@@ -1,4 +1,4 @@
-//! `runviz` — Headless ML Research Visualization Tools: `render`, `rank`, `zoom`, `summary`, `gallery`, `hist`, `ingest-hist`.
+//! `runviz` — Headless ML Research Visualization Tools: `render`, `rank`, `zoom`, `summary`, `gallery`, `hist`, `spec`, `ingest-hist`.
 
 mod data;
 mod expr;
@@ -6,6 +6,7 @@ mod hist;
 mod hist_render;
 mod render;
 mod sets;
+mod spec;
 mod summary;
 mod toon;
 mod webp_fast;
@@ -17,9 +18,10 @@ use std::process;
 use std::time::Instant;
 
 use data::Table;
-use hist::{filter_layers, load_histograms, print_hist_summary, run_ingest_hist};
+use hist::{filter_layers, load_histograms, order_layers, print_hist_summary, run_ingest_hist, HistSort};
 use hist_render::{render_histograms, HistMode, HistRenderOpts};
 use render::{prune_empty_panels, render_gallery, render_spec, PanelSpec, SmoothMode, YScale};
+use spec::{filter_spec_layers, load_spectra, print_spec_summary, render_spectra, SpecMode, SpecRenderOpts};
 use sets::{print_rank_table, select_runs, RunSetFile};
 use summary::run_summary;
 use toon::{parse_dual_scale, parse_range, parse_size, RenderSpec};
@@ -118,8 +120,22 @@ enum Cmd {
         out: PathBuf,
         mode: HistMode,
         symlog: bool,
+        group_scale: bool,
+        sort: HistSort,
+        top: Option<usize>,
         layers: Vec<String>,
         step: Option<i64>,
+        size: Option<(u32, u32)>,
+        cols: Option<usize>,
+        title: Option<String>,
+        summary: bool,
+        json: bool,
+    },
+    Spec {
+        input: PathBuf,
+        out: PathBuf,
+        mode: SpecMode,
+        layers: Vec<String>,
         size: Option<(u32, u32)>,
         cols: Option<usize>,
         title: Option<String>,
@@ -158,12 +174,20 @@ USAGE:
   runviz gallery <img_or_run>... [--media <name>] [--labels 'Ep 1|Ep 2'] -o <strip.webp>
 
   runviz hist <run_dir_or_hist_jsonl> -o <out.webp> [OPTIONS]
-      --mode <m>            histmap (default, 2D density+quantiles over time) | ridgeline | layerhist
-      --scale <s|l>         lin (default) | symlog
+      --mode <m>            histmap (default) | ridgeline | layerhist | diffmap | tail
+      --scale <s|l>         lin (default) | symlog (exact Jacobian PDF + collision-free ticks)
+      --no-group-scale      Disable automatic scale grouping in --mode layerhist
+      --sort <k>            Order layers: name (default) | drift | kurt | crest | rms_delta
+      --top <N>             Limit to top N layers after --sort
       --layers <p1,p2>      Glob or substring filter on layer names (e.g. 'act/*,*attn*')
       --step <N>            Target step for --mode layerhist (defaults to latest step)
       --size <WxH>          Canvas pixels (default 1800xAuto)   --cols <N>   --title <text>
-      --summary [--json]    Print compact health/quantile/drift summary table (no image needed)
+      --summary [--json]    Print compact health/W1-drift/quantile/crest summary table
+
+  runviz spec <run_dir_or_spectra_jsonl> -o <out.webp> [OPTIONS]
+      --mode <m>            scree (default, log-log singular/eigenvalues) | specmap (2D over time)
+      --layers <p1,p2>      Glob or substring filter on layer names
+      --size <WxH>          --cols <N>   --title <text>   --summary [--json]
 
   runviz ingest-hist <ring_file> <out_histograms.jsonl> [--parent-pid <PID>]
       Background POSIX mmap ring-buffer consumer (auto-spawned by Python run.hist())"
@@ -185,8 +209,9 @@ fn parse_args() -> Result<Cmd, String> {
         "summary" => parse_summary(&args[1..]),
         "gallery" => parse_gallery(&args[1..]),
         "hist" | "histmap" | "dist" => parse_hist(&args[1..]),
+        "spec" | "spectrum" | "svd" | "eig" => parse_spec(&args[1..]),
         "ingest-hist" => parse_ingest_hist(&args[1..]),
-        other => Err(format!("unknown subcommand '{other}' (use render, rank, zoom, summary, gallery, hist, or ingest-hist)")),
+        other => Err(format!("unknown subcommand '{other}' (use render, rank, zoom, summary, gallery, hist, spec, or ingest-hist)")),
     }
 }
 
@@ -376,6 +401,9 @@ fn parse_hist(args: &[String]) -> Result<Cmd, String> {
     let mut out = PathBuf::from("histograms.webp");
     let mut mode = HistMode::Histmap;
     let mut symlog = false;
+    let mut group_scale = true;
+    let mut sort = HistSort::Name;
+    let mut top = None;
     let mut layers = Vec::new();
     let (mut step, mut size, mut cols, mut title) = (None, None, None, None);
     let (mut summary, mut json) = (false, false);
@@ -392,6 +420,10 @@ fn parse_hist(args: &[String]) -> Result<Cmd, String> {
                     other => return Err(format!("invalid --scale '{other}' (use lin or symlog)")),
                 }
             }
+            "--group-scale" => group_scale = true,
+            "--no-group-scale" => group_scale = false,
+            "--sort" => { i += 1; sort = HistSort::parse(req(args, i, "--sort")?)?; }
+            "--top" => { i += 1; top = Some(req(args, i, "--top")?.parse().map_err(|_| "bad --top")?); }
             "--layers" | "--layer" | "-l" => {
                 i += 1;
                 layers.extend(
@@ -414,7 +446,43 @@ fn parse_hist(args: &[String]) -> Result<Cmd, String> {
         i += 1;
     }
     let input = input.ok_or("hist requires <run_dir_or_hist_jsonl>")?;
-    Ok(Cmd::Hist { input, out, mode, symlog, layers, step, size, cols, title, summary, json })
+    Ok(Cmd::Hist { input, out, mode, symlog, group_scale, sort, top, layers, step, size, cols, title, summary, json })
+}
+
+fn parse_spec(args: &[String]) -> Result<Cmd, String> {
+    let mut input: Option<PathBuf> = None;
+    let mut out = PathBuf::from("spectra.webp");
+    let mut mode = SpecMode::Scree;
+    let mut layers = Vec::new();
+    let (mut size, mut cols, mut title) = (None, None, None);
+    let (mut summary, mut json) = (false, false);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--out" => { i += 1; out = PathBuf::from(req(args, i, "--out")?); }
+            "--mode" | "-m" => { i += 1; mode = SpecMode::parse(req(args, i, "--mode")?)?; }
+            "--layers" | "--layer" | "-l" => {
+                i += 1;
+                layers.extend(
+                    req(args, i, "--layers")?
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                );
+            }
+            "--size" => { i += 1; size = Some(parse_size(req(args, i, "--size")?)?); }
+            "--cols" => { i += 1; cols = Some(req(args, i, "--cols")?.parse().map_err(|_| "bad --cols")?); }
+            "--title" => { i += 1; title = Some(req(args, i, "--title")?.into()); }
+            "--summary" => summary = true,
+            "--json" => { summary = true; json = true; }
+            "-h" | "--help" => usage(),
+            f if f.starts_with('-') => return Err(format!("unknown spec flag '{f}'")),
+            p => input = Some(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+    let input = input.ok_or("spec requires <run_dir_or_spectra_jsonl>")?;
+    Ok(Cmd::Spec { input, out, mode, layers, size, cols, title, summary, json })
 }
 
 fn sidecar_toon_path(out: &Path) -> PathBuf {
@@ -638,7 +706,7 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
         Cmd::IngestHist { ring_path, out_jsonl, parent_pid } => {
             run_ingest_hist(&ring_path, &out_jsonl, parent_pid)
         }
-        Cmd::Hist { input, out, mode, symlog, layers, step, size, cols, title, summary, json } => {
+        Cmd::Hist { input, out, mode, symlog, group_scale, sort, top, layers, step, size, cols, title, summary, json } => {
             let all = load_histograms(&input)?;
             let selected = filter_layers(&all, &layers);
             if selected.is_empty() {
@@ -648,19 +716,52 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
                     all.len()
                 ));
             }
+            let ordered = order_layers(&selected, sort, top);
             if summary {
-                return print_hist_summary(&selected, json);
+                return print_hist_summary(&ordered, json);
             }
             let (width, height) = match size {
                 Some((w, h)) => (w, Some(h)),
                 None => (1800, None),
             };
-            let opts = HistRenderOpts { mode, symlog, step, width, height, cols, title };
-            render_histograms(&selected, &opts, &out)?;
+            let opts = HistRenderOpts { mode, symlog, group_scale, step, width, height, cols, title };
+            render_histograms(&ordered, &opts, &out)?;
             let kb = fs::metadata(&out).map(|m| m.len() as f64 / 1024.0).unwrap_or(0.0);
-            let total_recs: usize = selected.values().map(Vec::len).sum();
+            let total_recs: usize = ordered.iter().map(|(_, v)| v.len()).sum();
             eprintln!(
                 "[runviz] hist ({:?}, {} layers, {} snapshots) -> {} ({:.1} KiB) in {:.1}ms",
+                mode,
+                ordered.len(),
+                total_recs,
+                out.display(),
+                kb,
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
+            Ok(())
+        }
+        Cmd::Spec { input, out, mode, layers, size, cols, title, summary, json } => {
+            let all = load_spectra(&input)?;
+            let selected = filter_spec_layers(&all, &layers);
+            if selected.is_empty() {
+                return Err(format!(
+                    "no spectrum layers matched {:?} (available: {} layers)",
+                    layers,
+                    all.len()
+                ));
+            }
+            if summary {
+                return print_spec_summary(&selected, json);
+            }
+            let (width, height) = match size {
+                Some((w, h)) => (w, Some(h)),
+                None => (1800, None),
+            };
+            let opts = SpecRenderOpts { mode, width, height, cols, title };
+            render_spectra(&selected, &opts, &out)?;
+            let kb = fs::metadata(&out).map(|m| m.len() as f64 / 1024.0).unwrap_or(0.0);
+            let total_recs: usize = selected.iter().map(|(_, v)| v.len()).sum();
+            eprintln!(
+                "[runviz] spec ({:?}, {} layers, {} snapshots) -> {} ({:.1} KiB) in {:.1}ms",
                 mode,
                 selected.len(),
                 total_recs,

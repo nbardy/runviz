@@ -330,6 +330,232 @@ fn sorted_quantile(sorted: &[f32], q: f64) -> f64 {
     (sorted[i0] as f64) * (1.0 - frac) + (sorted[i1] as f64) * frac
 }
 
+/// Detect whether a layer represents a non-negative sparse activation (e.g. ReLU / ReLU²).
+pub fn is_relu_like(name: &str, min_v: f64, zero_frac: f64, skew: f64) -> bool {
+    let lo = name.to_ascii_lowercase();
+    if lo.contains("relu") || lo.contains("gelu2") || lo.contains("silu2") {
+        return true;
+    }
+    min_v >= -1e-6 && zero_frac >= 0.20 && skew > 1.8
+}
+
+/// Calibrated distribution-aware health flags (eliminates ReLU² false alarms and catches 10σ linear outliers).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_health_flags(
+    name: &str,
+    nan_cnt: u64,
+    inf_cnt: u64,
+    zero_frac: f64,
+    mean: f64,
+    std: f64,
+    rms: f64,
+    skew: f64,
+    kurt: f64,
+    min_v: f64,
+    max_v: f64,
+) -> Vec<String> {
+    let mut flags = Vec::new();
+    if nan_cnt > 0 || inf_cnt > 0 {
+        flags.push("NAN_INF".into());
+    }
+    if zero_frac > 0.85 {
+        flags.push("DEAD".into());
+    }
+    if std < 1e-5 {
+        flags.push("COLLAPSE".into());
+    }
+    let max_abs = max_v.abs().max(min_v.abs());
+    let crest = if rms > 1e-9 { max_abs / rms } else { 0.0 };
+    let lo = name.to_ascii_lowercase();
+
+    if lo.contains("logit") {
+        if max_abs > 28.0 || kurt > 40.0 {
+            flags.push("SPIKE".into());
+        }
+        if std > 1e-9 && mean.abs() > 4.5 * std {
+            flags.push("SHIFT".into());
+        }
+    } else if is_relu_like(name, min_v, zero_frac, skew) {
+        // Exact ReLU(N(-0.15, 1))^2 has kurt=27.6, crest=29.2 -> only flag true heavy tails!
+        if kurt > 120.0 || crest > 35.0 {
+            flags.push("SPIKE".into());
+        }
+    } else {
+        if kurt > 25.0 || crest > 15.0 {
+            flags.push("SPIKE".into());
+        } else if kurt > 10.0 || crest > 8.0 {
+            flags.push("OUTLIER".into());
+        }
+        if std > 1e-9 && mean.abs() > 3.0 * std {
+            flags.push("DRIFT".into());
+        }
+    }
+    flags
+}
+
+/// Format kurtosis without `-0.0` or silent clamping.
+pub fn fmt_kurt(k: f64) -> String {
+    if !k.is_finite() {
+        return "nan".into();
+    }
+    let clean = if k.abs() < 0.05 { 0.0 } else { k };
+    if clean > 999.9 {
+        ">999".into()
+    } else if clean < -99.9 {
+        "<-99".into()
+    } else {
+        format!("{clean:.1}")
+    }
+}
+
+/// Exact 1D Wasserstein-1 (Earth Mover's Distance) between two histogram snapshots, normalized by `a.std` (or `a.rms`).
+pub fn wasserstein1_norm(a: &HistRecord, b: &HistRecord) -> f64 {
+    let lo = a.lo.min(b.lo);
+    let hi = a.hi.max(b.hi);
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return 0.0;
+    }
+    let n_grid = 128_usize;
+    let dx = (hi - lo) / (n_grid as f64);
+    let mut cdf_a = 0.0_f64;
+    let mut cdf_b = 0.0_f64;
+    let mut emd = 0.0_f64;
+    for i in 0..n_grid {
+        let x0 = lo + (i as f64) * dx;
+        let x1 = x0 + dx;
+        cdf_a += interval_mass(a, x0, x1);
+        cdf_b += interval_mass(b, x0, x1);
+        emd += (cdf_a - cdf_b).abs() * dx;
+    }
+    let scale = a.std.max(a.rms).max(1e-9);
+    emd / scale
+}
+
+/// Exact probability mass of `rec` falling in `[val_lo, val_hi]`.
+pub fn interval_mass(rec: &HistRecord, val_lo: f64, val_hi: f64) -> f64 {
+    let nb = rec.counts.len();
+    if nb == 0 || rec.hi <= rec.lo || val_hi <= val_lo || val_hi <= rec.lo || val_lo >= rec.hi {
+        return 0.0;
+    }
+    let total: f64 = rec.counts.iter().map(|&c| c as f64).sum::<f64>().max(1.0);
+    let use_sym = rec.scale == "symlog";
+    let (r_lo, r_hi, q_lo, q_hi) = if use_sym {
+        (
+            symlog(rec.lo, rec.linthresh),
+            symlog(rec.hi, rec.linthresh),
+            symlog(val_lo.max(rec.lo), rec.linthresh),
+            symlog(val_hi.min(rec.hi), rec.linthresh),
+        )
+    } else {
+        (rec.lo, rec.hi, val_lo.max(rec.lo), val_hi.min(rec.hi))
+    };
+    if q_hi <= q_lo {
+        return 0.0;
+    }
+    let span = (r_hi - r_lo).max(1e-15);
+    let bin_w = span / (nb as f64);
+    let k0 = (((q_lo - r_lo) / bin_w).floor() as isize).clamp(0, (nb - 1) as isize) as usize;
+    let k1 = (((q_hi - r_lo) / bin_w).ceil() as isize).clamp(0, nb as isize) as usize;
+    let mut mass = 0.0_f64;
+    for k in k0..k1 {
+        let c = rec.counts[k];
+        if c == 0 {
+            continue;
+        }
+        let b0 = r_lo + (k as f64) * bin_w;
+        let b1 = b0 + bin_w;
+        let ov = (q_hi.min(b1) - q_lo.max(b0)).max(0.0);
+        if ov > 0.0 {
+            mass += (c as f64 / total) * (ov / bin_w);
+        }
+    }
+    mass
+}
+
+impl HistRecord {
+    pub fn crest(&self) -> f64 {
+        if self.rms > 1e-9 {
+            self.max.abs().max(self.min.abs()) / self.rms
+        } else {
+            0.0
+        }
+    }
+
+    pub fn calibrated_flags(&self) -> Vec<String> {
+        compute_health_flags(
+            &self.name,
+            self.nan,
+            self.inf,
+            self.zero_frac,
+            self.mean,
+            self.std,
+            self.rms,
+            self.skew,
+            self.kurt,
+            self.min,
+            self.max,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistSort {
+    Name,
+    Drift,
+    Kurt,
+    Crest,
+    RmsDelta,
+}
+
+impl HistSort {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "name" | "alpha" => Ok(Self::Name),
+            "drift" | "emd" | "w1" => Ok(Self::Drift),
+            "kurt" | "kurtosis" => Ok(Self::Kurt),
+            "crest" | "spike" | "outlier" => Ok(Self::Crest),
+            "rms" | "rms_delta" | "delta" => Ok(Self::RmsDelta),
+            other => Err(format!("invalid --sort '{other}' (use name, drift, kurt, crest, or rms_delta)")),
+        }
+    }
+}
+
+/// Sort layers by chosen metric and optionally retain top `N`.
+pub fn order_layers(
+    by_layer: &BTreeMap<String, Vec<HistRecord>>,
+    sort: HistSort,
+    top: Option<usize>,
+) -> Vec<(String, Vec<HistRecord>)> {
+    let mut items: Vec<(String, Vec<HistRecord>)> = by_layer
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if sort != HistSort::Name {
+        items.sort_by(|a, b| {
+            let sa = layer_sort_score(&a.1, sort);
+            let sb = layer_sort_score(&b.1, sort);
+            sb.total_cmp(&sa).then_with(|| a.0.cmp(&b.0))
+        });
+    }
+    if let Some(n) = top {
+        items.truncate(n.max(1));
+    }
+    items
+}
+
+pub fn layer_sort_score(recs: &[HistRecord], sort: HistSort) -> f64 {
+    let (Some(first), Some(last)) = (recs.first(), recs.last()) else {
+        return 0.0;
+    };
+    match sort {
+        HistSort::Name => 0.0,
+        HistSort::Drift => wasserstein1_norm(first, last),
+        HistSort::Kurt => last.kurt.abs(),
+        HistSort::Crest => last.crest(),
+        HistSort::RmsDelta => ((last.rms - first.rms).abs()) / first.rms.max(1e-9),
+    }
+}
+
 /// Compute exact distribution stats + Wilkinson nice-bounded histogram boxes on `values`.
 pub fn compute_histogram(
     name: &str,
@@ -479,22 +705,9 @@ pub fn compute_histogram(
         }
     }
 
-    let mut flags = Vec::new();
-    if nan_cnt > 0 || inf_cnt > 0 {
-        flags.push("NAN_INF".into());
-    }
-    if zero_frac > 0.85 {
-        flags.push("DEAD".into());
-    }
-    if kurt > 25.0 || (rms > 1e-9 && max_v.abs().max(min_v.abs()) > 20.0 * rms) {
-        flags.push("SPIKE".into());
-    }
-    if std < 1e-5 {
-        flags.push("COLLAPSE".into());
-    }
-    if std > 1e-9 && mean.abs() > 3.0 * std {
-        flags.push("DRIFT".into());
-    }
+    let flags = compute_health_flags(
+        name, nan_cnt, inf_cnt, zero_frac, mean, std, rms, skew, kurt, min_v, max_v,
+    );
 
     HistRecord {
         step,
@@ -858,12 +1071,16 @@ pub fn filter_layers(
 }
 
 /// Print a compact health & distribution evolution summary table across all layers.
-pub fn print_hist_summary(by_layer: &BTreeMap<String, Vec<HistRecord>>, as_json: bool) -> Result<(), String> {
+pub fn print_hist_summary(
+    layers: &[(String, Vec<HistRecord>)],
+    as_json: bool,
+) -> Result<(), String> {
     if as_json {
         let mut arr = Vec::new();
-        for (name, recs) in by_layer {
+        for (name, recs) in layers {
             let Some(first) = recs.first() else { continue };
             let Some(last) = recs.last() else { continue };
+            let w1 = wasserstein1_norm(first, last);
             arr.push(json!({
                 "layer": name,
                 "steps": recs.len(),
@@ -871,6 +1088,8 @@ pub fn print_hist_summary(by_layer: &BTreeMap<String, Vec<HistRecord>>, as_json:
                 "step_last": last.step,
                 "rms_first": round_sig(first.rms),
                 "rms_last": round_sig(last.rms),
+                "w1_drift": round_n(w1, 4),
+                "crest_last": round_n(last.crest(), 2),
                 "zero_frac_last": round_n(last.zero_frac, 4),
                 "kurt_last": round_n(last.kurt, 2),
                 "p01_last": round_sig(last.p01),
@@ -878,7 +1097,7 @@ pub fn print_hist_summary(by_layer: &BTreeMap<String, Vec<HistRecord>>, as_json:
                 "p99_last": round_sig(last.p99),
                 "min_last": round_sig(last.min),
                 "max_last": round_sig(last.max),
-                "flags": last.flags,
+                "flags": last.calibrated_flags(),
             }));
         }
         println!("{}", serde_json::to_string_pretty(&arr).unwrap_or_default());
@@ -886,24 +1105,28 @@ pub fn print_hist_summary(by_layer: &BTreeMap<String, Vec<HistRecord>>, as_json:
     }
 
     println!(
-        "{:<26} {:>5} {:>15} {:>7} {:>7} {:>18} {:>16} FLAGS",
-        "LAYER", "PTS", "RMS (0 -> N)", "ZERO%", "KURT", "P01 .. P99", "MIN .. MAX"
+        "{:<26} {:>4} {:>15} {:>6} {:>6} {:>6} {:>6} {:>17} {:>16} FLAGS",
+        "LAYER", "PTS", "RMS (0 -> N)", "W1/σ", "ZERO%", "KURT", "CREST", "P01 .. P99", "MIN .. MAX"
     );
-    println!("{}", "-".repeat(108));
-    for (name, recs) in by_layer {
+    println!("{}", "-".repeat(120));
+    for (name, recs) in layers {
         let Some(first) = recs.first() else { continue };
         let Some(last) = recs.last() else { continue };
+        let w1 = wasserstein1_norm(first, last);
         let rms_s = format!("{}->{}", fmt_num(first.rms), fmt_num(last.rms));
         let p_s = format!("{}..{}", fmt_num(last.p01), fmt_num(last.p99));
         let mm_s = format!("{}..{}", fmt_num(last.min), fmt_num(last.max));
-        let fl = if last.flags.is_empty() { "OK".into() } else { last.flags.join(",") };
+        let cflags = last.calibrated_flags();
+        let fl = if cflags.is_empty() { "OK".into() } else { cflags.join(",") };
         println!(
-            "{:<26} {:>5} {:>15} {:>6.1}% {:>7.1} {:>18} {:>16} {}",
+            "{:<26} {:>4} {:>15} {:>6.3} {:>5.1}% {:>6} {:>6.1} {:>17} {:>16} {}",
             name,
             recs.len(),
             rms_s,
+            w1,
             last.zero_frac * 100.0,
-            last.kurt,
+            fmt_kurt(last.kurt),
+            last.crest(),
             p_s,
             mm_s,
             fl
@@ -942,6 +1165,22 @@ mod tests {
         assert_eq!(rec.underflow, 0);
         assert!(rec.flags.contains(&"SPIKE".to_string()));
         assert_eq!(rec.counts.iter().sum::<u32>() + rec.overflow + rec.underflow, vals.len() as u32);
+    }
+
+    #[test]
+    fn calibrated_flags_prevent_relu2_false_positives_and_catch_linear_outliers() {
+        // Normal shifted ReLU2: kurt=27.6, crest=29.2, zero_frac=0.56 -> should be OK (no false SPIKE)!
+        let f_relu = compute_health_flags("act/core0.relu2", 0, 0, 0.56, 0.5, 1.1, 1.2, 4.1, 27.6, 0.0, 35.0);
+        assert!(f_relu.is_empty(), "expected OK on normal ReLU2, got {:?}", f_relu);
+        // Heavy ReLU2: kurt=183, crest=40.8 -> SPIKE!
+        let f_relu_heavy = compute_health_flags("act/pre0.relu2", 0, 0, 0.54, 0.5, 1.0, 1.06, 8.0, 183.2, 0.0, 43.1);
+        assert!(f_relu_heavy.contains(&"SPIKE".to_string()));
+        // Linear residual 12-sigma outlier: kurt=16.8, crest=12.0 -> OUTLIER!
+        let f_lin = compute_health_flags("act/core0_Lend.in", 0, 0, 0.0, 0.0, 1.09, 1.09, -0.5, 16.8, -13.0, 8.8);
+        assert!(f_lin.contains(&"OUTLIER".to_string()));
+        // Benign softcap-30 handle logits: |mean|/std = 3.01 -> OK (not false DRIFT)!
+        let f_log = compute_health_flags("act/logits_h", 0, 0, 0.0, -9.48, 3.15, 9.99, 2.5, 9.6, -19.6, 11.2);
+        assert!(f_log.is_empty(), "expected OK on benign softcap-30 logits, got {:?}", f_log);
     }
 
     #[test]
