@@ -235,14 +235,121 @@ impl Table {
             cols.insert("_idx".into(), (0..len).map(|i| i as f64).collect());
         }
 
-        Ok(Self {
+        let mut tbl = Self {
             name: name.to_string(),
             len,
             cols,
             col_order,
             seams: Vec::new(),
             media,
-        })
+        };
+        tbl.dedup_restart_seams();
+        Ok(tbl)
+    }
+
+    /// Detect & deduplicate in-file restart seams (e.g., spot preemption resuming from an earlier
+    /// checkpoint and appending to the same `train.jsonl`): keeps the latest leg for any rolled-back
+    /// steps, unwraps `wall_s`/`elapsed_s` monotonically across seams, and marks each seam index.
+    fn dedup_restart_seams(&mut self) {
+        let Some(steps) = self.cols.get("step").cloned() else { return };
+        if self.len < 2 { return; }
+        let mut has_drop = false;
+        let mut prev_s = f64::NEG_INFINITY;
+        for &s in &steps {
+            if s.is_finite() {
+                if s <= prev_s {
+                    has_drop = true;
+                    break;
+                }
+                prev_s = s;
+            }
+        }
+        if !has_drop { return; }
+
+        // Split into contiguous monotonic segments on `step`.
+        let mut segs: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        let mut last_s = f64::NEG_INFINITY;
+        for (i, &s) in steps.iter().enumerate() {
+            if s.is_finite() {
+                if i > start && s <= last_s {
+                    segs.push((start, i));
+                    start = i;
+                }
+                last_s = s;
+            }
+        }
+        segs.push((start, self.len));
+        if segs.len() <= 1 { return; }
+
+        // Keep chronological rows via last-write-wins: when a later segment starts at `s0`,
+        // roll back any previously kept rows with `step >= s0` and record a resume seam at `s0`.
+        let mut kept: Vec<usize> = Vec::with_capacity(self.len);
+        let mut kept_steps: Vec<f64> = Vec::with_capacity(self.len);
+        let mut wall_shift: Vec<f64> = Vec::with_capacity(self.len);
+        let mut seam_steps: Vec<(i64, String)> = Vec::new();
+        let wall_col = self.cols.get("wall_s").cloned();
+        let mut acc_wall = 0.0_f64;
+
+        for (seg_idx, (a, b)) in segs.into_iter().enumerate() {
+            let first_s = steps[a..b].iter().copied().find(|v| v.is_finite());
+            if seg_idx > 0 {
+                if let Some(s0) = first_s {
+                    while let Some(&ks) = kept_steps.last() {
+                        if ks.is_finite() && ks >= s0 {
+                            kept.pop();
+                            kept_steps.pop();
+                            wall_shift.pop();
+                        } else {
+                            break;
+                        }
+                    }
+                    seam_steps.push((s0.round() as i64, format!("resume {}", s0.round() as i64)));
+                }
+                if let Some(ref wc) = wall_col {
+                    if let (Some(&last_idx), Some(&last_sh)) = (kept.last(), wall_shift.last()) {
+                        let prev_w = wc[last_idx];
+                        let cur_first_w = wc[a..b].iter().copied().find(|v| v.is_finite()).unwrap_or(0.0);
+                        if prev_w.is_finite() && cur_first_w < prev_w + last_sh {
+                            acc_wall = prev_w + last_sh;
+                        }
+                    }
+                }
+            }
+            for (i, &st) in steps.iter().enumerate().take(b).skip(a) {
+                kept.push(i);
+                kept_steps.push(st);
+                wall_shift.push(acc_wall);
+            }
+        }
+
+        let new_len = kept.len();
+        let mut new_cols: HashMap<String, Vec<f64>> = HashMap::with_capacity(self.cols.len());
+        for (k, v) in &self.cols {
+            let add_wall = k == "wall_s" || k == "elapsed_s";
+            let mut dst = Vec::with_capacity(new_len);
+            for (&src_i, &ws) in kept.iter().zip(wall_shift.iter()) {
+                let val = v[src_i];
+                dst.push(if add_wall && val.is_finite() { val + ws } else { val });
+            }
+            new_cols.insert(k.clone(), dst);
+        }
+        new_cols.insert("_idx".into(), (0..new_len).map(|i| i as f64).collect());
+
+        let mut step_to_idx: HashMap<i64, usize> = HashMap::with_capacity(new_len);
+        if let Some(ns) = new_cols.get("step") {
+            for (idx, &s) in ns.iter().enumerate() {
+                if s.is_finite() {
+                    step_to_idx.insert(s.round() as i64, idx);
+                }
+            }
+        }
+        self.seams = seam_steps
+            .into_iter()
+            .filter_map(|(st, lbl)| step_to_idx.get(&st).map(|&idx| (idx, lbl)))
+            .collect();
+        self.cols = new_cols;
+        self.len = new_len;
     }
 
     fn parse_delimited(name: &str, text: &str, tsv: bool) -> Result<Self, String> {
@@ -460,5 +567,23 @@ mod tests {
         let stitched = Table::stitch(vec![p, c]).unwrap();
         assert_eq!(stitched.get_col("env_steps").unwrap(), &[0.0, 100.0, 100.0, 150.0]);
         assert_eq!(stitched.seams.len(), 1);
+    }
+
+    #[test]
+    fn parse_jsonl_dedups_in_file_restart_seams() {
+        let log = concat!(
+            "{\"step\": 100, \"loss\": 3.0, \"wall_s\": 10.0}\n",
+            "{\"step\": 200, \"loss\": 2.5, \"wall_s\": 20.0}\n",
+            "{\"step\": 250, \"loss\": 2.4, \"wall_s\": 25.0}\n",
+            "{\"step\": 200, \"loss\": 2.55, \"wall_s\": 2.0}\n",
+            "{\"step\": 300, \"loss\": 2.1, \"wall_s\": 12.0}\n",
+        );
+        let t = Table::parse_jsonl("spot_run", log, Path::new(".")).unwrap();
+        assert_eq!(t.get_col("step").unwrap(), &[100.0, 200.0, 300.0]);
+        assert_eq!(t.get_col("loss").unwrap(), &[3.0, 2.55, 2.1]);
+        // Cumulative wall_s unwrapped monotonically across the restart seam!
+        assert_eq!(t.get_col("wall_s").unwrap(), &[10.0, 12.0, 22.0]);
+        assert_eq!(t.seams.len(), 1);
+        assert_eq!(t.seams[0], (1, "resume 200".into()));
     }
 }
