@@ -463,6 +463,224 @@ fn split_alias_expr(raw: &str) -> (Option<&str>, &str) {
     (None, s)
 }
 
+const PANEL_PAD: f32 = 6.0;
+const PANEL_GAP: f32 = 6.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub orig_panels: usize,
+    pub kept_panels: usize,
+    pub dropped_panels: usize,
+    pub dropped_series: usize,
+    pub orig_height: u32,
+    pub new_height: u32,
+}
+
+fn default_grid_cols(n: usize, cols: Option<usize>) -> usize {
+    cols.unwrap_or(match n {
+        1 => 1,
+        2 => 2,
+        3..=4 => 2,
+        5..=6 => 3,
+        7..=9 => 3,
+        _ => 4,
+    })
+    .max(1)
+}
+
+fn header_chrome_h(spec: &RenderSpec, compare: bool) -> f32 {
+    let title_h = if spec.title.is_some() { 22.0_f32 } else { 0.0_f32 };
+    let banner_h = if compare { 18.0_f32 } else { 0.0_f32 };
+    title_h + banner_h
+}
+
+fn in_x_range(x: f64, x_range: Option<(f64, f64)>) -> bool {
+    x.is_finite() && x_range.is_none_or(|(lo, hi)| x >= lo && x <= hi)
+}
+
+fn line_series_has_data(
+    expr_str: &str,
+    scale: YScale,
+    tables: &[Table],
+    x_vecs: &[Vec<f64>],
+    x_range: Option<(f64, f64)>,
+) -> bool {
+    let (_, clean_expr) = split_alias_expr(expr_str);
+    tables.iter().enumerate().any(|(ti, tbl)| {
+        let Some((xs, ys)) = eval_series_xy(clean_expr, tbl, &x_vecs[ti]) else {
+            return false;
+        };
+        xs.iter()
+            .zip(ys.iter())
+            .any(|(&x, &y)| in_x_range(x, x_range) && y.is_finite() && scale.map(y).is_finite())
+    })
+}
+
+fn scatter_series_has_data(
+    expr_str: &str,
+    scale: YScale,
+    tables: &[Table],
+    x_vecs: &[Vec<f64>],
+    x_range: Option<(f64, f64)>,
+) -> bool {
+    let parts: Vec<&str> = expr_str.split(':').map(|s| s.trim()).collect();
+    tables.iter().enumerate().any(|(ti, tbl)| {
+        let (x_owned, yv) = match parts.len() {
+            1 => match parse_expr(parts[0]).and_then(|a| eval_expr(&a, tbl)) {
+                Ok(y) => (None, y),
+                Err(_) => return false,
+            },
+            _ => match (
+                parse_expr(parts[0]).and_then(|a| eval_expr(&a, tbl)),
+                parse_expr(parts[1]).and_then(|a| eval_expr(&a, tbl)),
+            ) {
+                (Ok(x), Ok(y)) => (Some(x), y),
+                _ => return false,
+            },
+        };
+        let xv = x_owned.as_deref().unwrap_or(&x_vecs[ti]);
+        xv.iter()
+            .zip(yv.iter())
+            .any(|(&vx, &vy)| in_x_range(vx, x_range) && vy.is_finite() && scale.map(vy).is_finite())
+    })
+}
+
+fn hist_series_has_data(
+    expr_str: &str,
+    tables: &[Table],
+    x_vecs: &[Vec<f64>],
+    x_range: Option<(f64, f64)>,
+) -> bool {
+    tables.iter().enumerate().any(|(ti, tbl)| {
+        let Ok(ys) = parse_expr(expr_str).and_then(|a| eval_expr(&a, tbl)) else {
+            return false;
+        };
+        ys.iter().enumerate().any(|(i, &y)| {
+            if !y.is_finite() {
+                return false;
+            }
+            match x_range {
+                Some((lo, hi)) => x_vecs[ti]
+                    .get(i)
+                    .copied()
+                    .is_some_and(|x| x.is_finite() && x >= lo && x <= hi),
+                None => true,
+            }
+        })
+    })
+}
+
+/// Drop missing series from multi-series panels, drop panels with zero remaining data,
+/// and auto-reflow grid columns & canvas height so zero empty panels are rendered.
+pub fn prune_empty_panels(tables: &[Table], spec: &mut RenderSpec) -> Result<PruneReport, String> {
+    if tables.is_empty() || spec.panels.is_empty() {
+        return Ok(PruneReport {
+            orig_panels: spec.panels.len(),
+            kept_panels: spec.panels.len(),
+            dropped_panels: 0,
+            dropped_series: 0,
+            orig_height: spec.height,
+            new_height: spec.height,
+        });
+    }
+    let x_ast = parse_expr(&spec.x)?;
+    let x_vecs: Vec<Vec<f64>> = tables
+        .iter()
+        .map(|t| eval_expr(&x_ast, t))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let orig_panels = spec.panels.len();
+    let orig_height = spec.height;
+    let orig_cols = default_grid_cols(orig_panels, spec.cols);
+    let orig_rows = orig_panels.div_ceil(orig_cols);
+
+    let mut dropped_series = 0usize;
+    let mut kept = Vec::with_capacity(orig_panels);
+    for mut panel in std::mem::take(&mut spec.panels) {
+        match panel.kind {
+            PanelKind::Line => {
+                let y_before = panel.y_exprs.len();
+                let y2_before = panel.y2_exprs.len();
+                panel
+                    .y_exprs
+                    .retain(|e| line_series_has_data(e, panel.y_scale, tables, &x_vecs, spec.x_range));
+                panel
+                    .y2_exprs
+                    .retain(|e| line_series_has_data(e, panel.y2_scale, tables, &x_vecs, spec.x_range));
+                dropped_series +=
+                    (y_before - panel.y_exprs.len()) + (y2_before - panel.y2_exprs.len());
+                if panel.y_exprs.is_empty() && !panel.y2_exprs.is_empty() {
+                    panel.y_exprs = std::mem::take(&mut panel.y2_exprs);
+                    panel.y_scale = panel.y2_scale;
+                    panel.y_range = panel.y2_range.take();
+                } else if panel.y2_exprs.is_empty() {
+                    panel.y2_range = None;
+                    panel.y2_scale = panel.y_scale;
+                }
+                if !panel.y_exprs.is_empty() {
+                    kept.push(panel);
+                }
+            }
+            PanelKind::Scatter => {
+                let before = panel.y_exprs.len();
+                panel
+                    .y_exprs
+                    .retain(|e| scatter_series_has_data(e, panel.y_scale, tables, &x_vecs, spec.x_range));
+                dropped_series += before - panel.y_exprs.len();
+                if !panel.y_exprs.is_empty() {
+                    kept.push(panel);
+                }
+            }
+            PanelKind::Hist => {
+                let before = panel.y_exprs.len();
+                panel
+                    .y_exprs
+                    .retain(|e| hist_series_has_data(e, tables, &x_vecs, spec.x_range));
+                dropped_series += before - panel.y_exprs.len();
+                if !panel.y_exprs.is_empty() {
+                    kept.push(panel);
+                }
+            }
+        }
+    }
+
+    if kept.is_empty() {
+        return Err(format!(
+            "--prune-empty removed all {orig_panels} panels (no matching series with finite data)"
+        ));
+    }
+
+    spec.panels = kept;
+    let kept_panels = spec.panels.len();
+    if spec.cols.is_some_and(|c| c > kept_panels) {
+        spec.cols = Some(kept_panels.max(1));
+    }
+    let new_cols = default_grid_cols(kept_panels, spec.cols);
+    let new_rows = kept_panels.div_ceil(new_cols);
+    if new_rows < orig_rows {
+        let chrome_h = 2.0 * PANEL_PAD + header_chrome_h(spec, tables.len() > 1);
+        let orig_ph = ((spec.height as f32
+            - chrome_h
+            - (orig_rows.saturating_sub(1) as f32) * PANEL_GAP)
+            / orig_rows as f32)
+            .max(70.0);
+        spec.height = (chrome_h
+            + new_rows as f32 * orig_ph
+            + (new_rows.saturating_sub(1) as f32) * PANEL_GAP)
+            .round()
+            .max(120.0) as u32;
+    }
+
+    Ok(PruneReport {
+        orig_panels,
+        kept_panels,
+        dropped_panels: orig_panels - kept_panels,
+        dropped_series,
+        orig_height,
+        new_height: spec.height,
+    })
+}
+
 pub fn render_spec(tables: &[Table], spec: &RenderSpec, out_path: &Path) -> Result<(), String> {
     if tables.is_empty() || spec.panels.is_empty() {
         return Err("nothing to render".into());
@@ -477,10 +695,9 @@ pub fn render_spec(tables: &[Table], spec: &RenderSpec, out_path: &Path) -> Resu
     let run_keys = build_compact_run_keys(tables);
     let compare = tables.len() > 1;
 
-    let pad = 6.0_f32;
+    let pad = PANEL_PAD;
     let title_h = if spec.title.is_some() { 22.0_f32 } else { 0.0_f32 };
-    let banner_h = if compare { 18.0_f32 } else { 0.0_f32 };
-    let header_h = title_h + banner_h;
+    let header_h = header_chrome_h(spec, compare);
 
     if let Some(title) = &spec.title {
         fc.draw(&mut pix.as_mut(), title, pad + 2.0, 3.0, 14.0, TEXT_MAIN);
@@ -507,16 +724,9 @@ pub fn render_spec(tables: &[Table], spec: &RenderSpec, out_path: &Path) -> Resu
     }
 
     let n = spec.panels.len();
-    let cols = spec.cols.unwrap_or(match n {
-        1 => 1,
-        2 => 2,
-        3..=4 => 2,
-        5..=6 => 3,
-        7..=9 => 3,
-        _ => 4,
-    });
+    let cols = default_grid_cols(n, spec.cols);
     let rows = n.div_ceil(cols);
-    let gap = 6.0_f32;
+    let gap = PANEL_GAP;
     let pw = ((spec.width as f32 - 2.0 * pad - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(100.0);
     let ph = ((spec.height as f32 - 2.0 * pad - header_h - gap * (rows.saturating_sub(1) as f32)) / rows as f32).max(70.0);
     let ctx = RenderCtx { tables, run_keys: &run_keys, x_vecs: &x_vecs, spec };
@@ -719,7 +929,7 @@ fn render_line_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCt
         }
     }
 
-    draw_right_badges(pix, fc, pb, badges);
+    let badge_w = draw_right_badges(pix, fc, pb, badges);
     let legend: Vec<(&str, [u8; 3])> = series.iter().map(|s| (s.label.as_str(), s.color)).collect();
     let sc_tag = if has_y2 && panel.y_scale != panel.y2_scale {
         format!(" [{}|{}]", panel.y_scale.to_str(), panel.y2_scale.to_str())
@@ -728,7 +938,8 @@ fn render_line_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCt
     } else {
         String::new()
     };
-    draw_panel_header(pix, fc, pb, &panel.id, &format!("{}{sc_tag}", panel.title), &legend);
+    let hdr = format!("[{}] {}{sc_tag}", panel.id, panel.title);
+    draw_panel_header(pix, fc, pb, &hdr, &legend, badge_w);
 }
 
 fn render_scatter_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCtx<'_>, panel: &PanelSpec, pb: &PanelBox) {
@@ -815,7 +1026,8 @@ fn render_scatter_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &Rende
     }
 
     let legend: Vec<(&str, [u8; 3])> = groups.iter().map(|g| (g.label.as_str(), g.color)).collect();
-    draw_panel_header(pix, fc, pb, &panel.id, &panel.title, &legend);
+    let hdr = format!("[{}] {}", panel.id, panel.title);
+    draw_panel_header(pix, fc, pb, &hdr, &legend, 0.0);
 }
 
 fn render_hist_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCtx<'_>, panel: &PanelSpec, pb: &PanelBox) {
@@ -835,7 +1047,8 @@ fn render_hist_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCt
         }
     }
     if vals.is_empty() {
-        draw_panel_header(pix, fc, pb, &panel.id, &panel.title, &[]);
+        let hdr = format!("[{}] {}", panel.id, panel.title);
+        draw_panel_header(pix, fc, pb, &hdr, &[], 0.0);
         return;
     }
     vals.sort_by(|a, b| a.total_cmp(b));
@@ -868,8 +1081,9 @@ fn render_hist_panel(pix: &mut PixmapMut<'_>, fc: &mut FontCache, ctx: &RenderCt
         draw_vdashed(pix, sx, pb.plot_y, pb.plot_y + pb.plot_h, c, 1.3);
     }
     let stats = format!("μ={} p95={}", fmt_num(mean), fmt_num(p95));
-    draw_right_badges(pix, fc, pb, vec![(pb.plot_y + 18.0, stats, PALETTE[4])]);
-    draw_panel_header(pix, fc, pb, &panel.id, &panel.title, &[]);
+    let badge_w = draw_right_badges(pix, fc, pb, vec![(pb.plot_y + 18.0, stats, PALETTE[4])]);
+    let hdr = format!("[{}] {}", panel.id, panel.title);
+    draw_panel_header(pix, fc, pb, &hdr, &[], badge_w);
 }
 
 fn draw_axes_grid(
@@ -928,8 +1142,14 @@ fn draw_axes_grid(
     }
 }
 
-fn draw_right_badges(pix: &mut PixmapMut<'_>, fc: &mut FontCache, pb: &PanelBox, mut badges: Vec<(f32, String, [u8; 3])>) {
-    if badges.is_empty() { return; }
+/// Draw right-edge value pills and return the horizontal width occupied from `plot_x + plot_w`.
+fn draw_right_badges(
+    pix: &mut PixmapMut<'_>,
+    fc: &mut FontCache,
+    pb: &PanelBox,
+    mut badges: Vec<(f32, String, [u8; 3])>,
+) -> f32 {
+    if badges.is_empty() { return 0.0; }
     badges.sort_by(|a, b| a.0.total_cmp(&b.0));
     let sz = 11.0_f32;
     let gap = 14.5_f32;
@@ -952,11 +1172,166 @@ fn draw_right_badges(pix: &mut PixmapMut<'_>, fc: &mut FontCache, pb: &PanelBox,
             ys[i] = (ys[i + 1] - gap).max(top_lim);
         }
     }
+    let mut max_tw = 0.0_f32;
     for (by, (_, txt, col)) in ys.into_iter().zip(badges) {
         let tw = fc.measure(&txt, sz);
+        max_tw = max_tw.max(tw);
         let bx = (pb.plot_x + pb.plot_w - tw - 6.0).max(pb.plot_x + 2.0);
         fill_rect(pix, bx - 3.0, by - 6.5, tw + 6.0, 13.5, [15, 17, 22, 225]);
         fc.draw(pix, &txt, bx, by - 5.5, sz, [col[0], col[1], col[2], 255]);
+    }
+    max_tw + 9.0
+}
+
+#[derive(Clone, Debug)]
+struct LegendItem {
+    text: String,
+    color: [u8; 3],
+    text_w: f32,
+    has_swatch: bool,
+}
+
+#[derive(Clone, Debug)]
+struct HeaderLayout {
+    hdr_text: String,
+    pill_x: f32,
+    pill_y: f32,
+    pill_w: f32,
+    pill_h: f32,
+    lines: Vec<Vec<LegendItem>>,
+}
+
+fn fit_text(measure: &mut impl FnMut(&str, f32) -> f32, text: &str, size: f32, max_w: f32) -> (String, f32) {
+    let w = measure(text, size);
+    if w <= max_w || text.is_empty() {
+        return (text.to_string(), w);
+    }
+    let ell_w = measure("…", size);
+    if max_w <= ell_w {
+        return (String::new(), 0.0);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cand: String = chars[..mid].iter().chain(std::iter::once(&'…')).collect();
+        if measure(&cand, size) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        ("…".to_string(), ell_w)
+    } else {
+        let out: String = chars[..lo].iter().chain(std::iter::once(&'…')).collect();
+        let ow = measure(&out, size);
+        (out, ow)
+    }
+}
+
+fn layout_panel_header(
+    measure: &mut impl FnMut(&str, f32) -> f32,
+    pb: &PanelBox,
+    hdr: &str,
+    legend: &[(&str, [u8; 3])],
+    right_badge_w: f32,
+) -> HeaderLayout {
+    const TITLE_SZ: f32 = 12.0;
+    const LEG_SZ: f32 = 10.5;
+    const PAD_X: f32 = 4.0;
+    const SWATCH_W: f32 = 9.5;
+    const ITEM_GAP: f32 = 7.0;
+    const HDR_H: f32 = 16.5;
+    const LINE_H: f32 = 13.5;
+
+    let avail_w = (pb.plot_w - 4.0).max(16.0);
+    let right_margin = if right_badge_w > 0.0 {
+        right_badge_w + 8.0
+    } else {
+        6.0
+    };
+    let min_pill_w = 40.0_f32.min(avail_w);
+    let max_pill_w = (pb.plot_w - 2.0 - right_margin).max(min_pill_w).min(avail_w);
+    let inner_w = (max_pill_w - 2.0 * PAD_X).max(8.0);
+
+    let (hdr_text, hdr_w) = fit_text(measure, hdr, TITLE_SZ, inner_w);
+    let max_lines = (((pb.plot_h * 0.45) - HDR_H) / LINE_H).floor().clamp(1.0, 4.0) as usize;
+
+    let mut lines: Vec<Vec<LegendItem>> = Vec::new();
+    let mut max_line_w = 0.0_f32;
+    if legend.len() > 1 {
+        let mut cur_line: Vec<LegendItem> = Vec::new();
+        let mut cur_w = 0.0_f32;
+        let max_item_text_w = (inner_w - SWATCH_W).max(4.0);
+
+        for (idx, &(lbl, col)) in legend.iter().enumerate() {
+            let compact = short_lbl(lbl, 18);
+            let (s, sw) = fit_text(measure, &compact, LEG_SZ, max_item_text_w);
+            let item_w = SWATCH_W + sw;
+            let need_w = if cur_line.is_empty() { item_w } else { ITEM_GAP + item_w };
+
+            if !cur_line.is_empty() && cur_w + need_w > inner_w {
+                if lines.len() + 1 >= max_lines {
+                    let mut rem = legend.len() - idx;
+                    loop {
+                        let tag = format!("+{rem}");
+                        let tag_w = measure(&tag, LEG_SZ);
+                        let tag_need = if cur_line.is_empty() { tag_w } else { ITEM_GAP + tag_w };
+                        if cur_w + tag_need <= inner_w {
+                            cur_line.push(LegendItem {
+                                text: tag,
+                                color: [TEXT_DIM[0], TEXT_DIM[1], TEXT_DIM[2]],
+                                text_w: tag_w,
+                                has_swatch: false,
+                            });
+                            cur_w += tag_need;
+                            break;
+                        }
+                        if let Some(popped) = cur_line.pop() {
+                            let popped_w = SWATCH_W + popped.text_w;
+                            cur_w = if cur_line.is_empty() {
+                                0.0
+                            } else {
+                                (cur_w - ITEM_GAP - popped_w).max(0.0)
+                            };
+                            rem += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                max_line_w = max_line_w.max(cur_w);
+                lines.push(cur_line);
+                cur_line = Vec::new();
+                cur_w = 0.0;
+            }
+
+            let add_w = if cur_line.is_empty() { item_w } else { ITEM_GAP + item_w };
+            cur_line.push(LegendItem {
+                text: s,
+                color: col,
+                text_w: sw,
+                has_swatch: true,
+            });
+            cur_w += add_w;
+        }
+        if !cur_line.is_empty() {
+            max_line_w = max_line_w.max(cur_w);
+            lines.push(cur_line);
+        }
+    }
+
+    let pill_w = (hdr_w.max(max_line_w) + 2.0 * PAD_X).min(max_pill_w);
+    let pill_h = HDR_H + (lines.len() as f32) * LINE_H;
+    HeaderLayout {
+        hdr_text,
+        pill_x: pb.plot_x + 2.0,
+        pill_y: pb.plot_y + 2.0,
+        pill_w,
+        pill_h,
+        lines,
     }
 }
 
@@ -964,54 +1339,30 @@ fn draw_panel_header(
     pix: &mut PixmapMut<'_>,
     fc: &mut FontCache,
     pb: &PanelBox,
-    id: &str,
-    title: &str,
+    hdr: &str,
     legend: &[(&str, [u8; 3])],
+    right_badge_w: f32,
 ) {
-    let hdr = format!("[{id}] {title}");
     let title_sz = 12.0_f32;
     let leg_sz = 10.5_f32;
-    let show_leg = legend.len() > 1;
-    let max_w = (pb.plot_w - 6.0).max(40.0);
-    let tw = fc.measure(&hdr, title_sz);
-
-    // Lay out legend into up to 2 wrapped lines so 7+ series never get clipped!
-    let mut leg_lines: Vec<Vec<(String, [u8; 3], f32)>> = Vec::new();
-    let mut max_line_w = 0.0_f32;
-    if show_leg {
-        let mut cur_line: Vec<(String, [u8; 3], f32)> = Vec::new();
-        let mut cur_w = 0.0_f32;
-        for &(lbl, col) in legend {
-            let s = short_lbl(lbl, 18);
-            let sw = fc.measure(&s, leg_sz);
-            let item_w = 10.0 + sw + 7.0;
-            if !cur_line.is_empty() && cur_w + item_w > max_w - 8.0 {
-                max_line_w = max_line_w.max(cur_w);
-                leg_lines.push(cur_line);
-                cur_line = Vec::new();
-                cur_w = 0.0;
-                if leg_lines.len() >= 2 { break; }
+    let lay = layout_panel_header(&mut |s, sz| fc.measure(s, sz), pb, hdr, legend, right_badge_w);
+    fill_rect(pix, lay.pill_x, lay.pill_y, lay.pill_w, lay.pill_h, [15, 17, 22, 215]);
+    fc.draw(pix, &lay.hdr_text, lay.pill_x + 4.0, lay.pill_y + 1.5, title_sz, TEXT_MAIN);
+    for (li, row) in lay.lines.iter().enumerate() {
+        let mut lx = lay.pill_x + 4.0;
+        let ly = lay.pill_y + 16.0 + (li as f32) * 13.5;
+        for (ii, item) in row.iter().enumerate() {
+            if ii > 0 {
+                lx += 7.0;
             }
-            cur_line.push((s, col, sw));
-            cur_w += item_w;
-        }
-        if !cur_line.is_empty() && leg_lines.len() < 2 {
-            max_line_w = max_line_w.max(cur_w);
-            leg_lines.push(cur_line);
-        }
-    }
-
-    let pill_w = (tw + 10.0).max(max_line_w + 10.0).min(max_w);
-    let pill_h = 16.5 + (leg_lines.len() as f32) * 13.5;
-    fill_rect(pix, pb.plot_x + 2.0, pb.plot_y + 2.0, pill_w, pill_h, [15, 17, 22, 215]);
-    fc.draw(pix, &hdr, pb.plot_x + 6.0, pb.plot_y + 3.5, title_sz, TEXT_MAIN);
-    for (li, row) in leg_lines.iter().enumerate() {
-        let mut lx = pb.plot_x + 6.0;
-        let ly = pb.plot_y + 18.0 + (li as f32) * 13.5;
-        for (s, col, sw) in row {
-            fill_rect(pix, lx, ly + 2.5, 7.0, 6.0, [col[0], col[1], col[2], 255]);
-            fc.draw(pix, s, lx + 9.5, ly, leg_sz, TEXT_DIM);
-            lx += 16.5 + *sw;
+            if item.has_swatch {
+                fill_rect(pix, lx, ly + 2.5, 7.0, 6.0, [item.color[0], item.color[1], item.color[2], 255]);
+                fc.draw(pix, &item.text, lx + 9.5, ly, leg_sz, TEXT_DIM);
+                lx += 9.5 + item.text_w;
+            } else {
+                fc.draw(pix, &item.text, lx, ly, leg_sz, TEXT_DIM);
+                lx += item.text_w;
+            }
         }
     }
 }
@@ -1068,8 +1419,16 @@ fn ramp_color(t: f64) -> [u8; 3] {
     ]
 }
 
-fn short_lbl(s: &str, max: usize) -> String {
-    if s.len() <= max { s.to_string() } else { format!("{}…", &s[..max.saturating_sub(1)]) }
+fn short_lbl(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    if let Some(stem) = s.strip_suffix("(R)").filter(|_| max_chars >= 5) {
+        let prefix: String = stem.chars().take(max_chars - 4).collect();
+        return format!("{prefix}…(R)");
+    }
+    let prefix: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
 }
 
 fn collect_screen_pts(
@@ -1241,4 +1600,218 @@ fn load_pixmap(path: &Path) -> Result<Pixmap, String> {
         return Err(format!("dwebp failed on {}: {}", path.display(), String::from_utf8_lossy(&out.stderr)));
     }
     Pixmap::decode_png(&out.stdout).map_err(|e| format!("decode dwebp PNG: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mono_measure(text: &str, size: f32) -> f32 {
+        text.chars().count() as f32 * size * 0.6
+    }
+
+    fn line_pixel_width(row: &[LegendItem]) -> f32 {
+        let mut w = 0.0_f32;
+        for (i, item) in row.iter().enumerate() {
+            if i > 0 {
+                w += 7.0;
+            }
+            w += if item.has_swatch { 9.5 } else { 0.0 } + item.text_w;
+        }
+        w
+    }
+
+    #[test]
+    fn legend_respects_right_badge_margin_and_wraps_multiarm() {
+        let pb = PanelBox {
+            px: 0.0,
+            py: 0.0,
+            ph: 360.0,
+            plot_x: 48.0,
+            plot_y: 4.0,
+            plot_w: 496.0,
+            plot_h: 339.0,
+        };
+        let badge_w = 44.0_f32;
+        let legend = vec![
+            ("ctrl_4m:starters", PALETTE[0]),
+            ("exp_4m:starters", PALETTE[1]),
+            ("ctrl_4m:bench", PALETTE[2]),
+            ("exp_4m:bench", PALETTE[3]),
+            ("ctrl_4m:team", PALETTE[4]),
+            ("exp_4m:team", PALETTE[5]),
+            ("ctrl_4m:rep_players_r_variation(R)", PALETTE[6]),
+            ("exp_4m:rep_players_r_variation(R)", PALETTE[7]),
+            ("ctrl_4m:global", PALETTE[0]),
+            ("exp_4m:global", PALETTE[1]),
+        ];
+        let long_hdr = "[isotropy_cos] Very Long Multi-Arm Panel Title That Must Not Collide With Right Edge Badges Or Axis Ticks";
+        let lay = layout_panel_header(&mut mono_measure, &pb, long_hdr, &legend, badge_w);
+
+        let badge_left_x = pb.plot_x + pb.plot_w - badge_w;
+        assert!(
+            lay.pill_x + lay.pill_w <= badge_left_x - 8.0 + 1e-3,
+            "pill right {} collided with badge left {}",
+            lay.pill_x + lay.pill_w,
+            badge_left_x
+        );
+        assert!(lay.hdr_text.ends_with('…'), "expected long header to truncate cleanly");
+        assert!(
+            mono_measure(&lay.hdr_text, 12.0) <= lay.pill_w - 8.0 + 1e-3,
+            "header text overflowed pill"
+        );
+        assert!(
+            lay.lines.len() >= 2 && lay.lines.len() <= 4,
+            "expected clean 2-4 line wrapping, got {}",
+            lay.lines.len()
+        );
+        let total_items: usize = lay.lines.iter().map(Vec::len).sum();
+        assert_eq!(total_items, legend.len(), "all 10 legend entries should fit without loss");
+        for row in &lay.lines {
+            let rw = line_pixel_width(row);
+            assert!(
+                lay.pill_x + 4.0 + rw <= badge_left_x - 12.0 + 1e-3,
+                "legend line right edge {} breached right-badge gutter",
+                lay.pill_x + 4.0 + rw
+            );
+        }
+        // Dual-axis (R) suffix preserved on truncated labels
+        let has_r_tag = lay
+            .lines
+            .iter()
+            .flatten()
+            .any(|it| it.text.ends_with("…(R)"));
+        assert!(has_r_tag, "expected truncated dual-axis label to preserve (R) suffix");
+    }
+
+    #[test]
+    fn legend_overflow_caps_lines_and_stays_inside_margin() {
+        let pb = PanelBox {
+            px: 0.0,
+            py: 0.0,
+            ph: 220.0,
+            plot_x: 48.0,
+            plot_y: 4.0,
+            plot_w: 340.0,
+            plot_h: 199.0,
+        };
+        let badge_w = 48.0_f32;
+        let names: Vec<String> = (0..24).map(|i| format!("arm{i}:metric_val")).collect();
+        let legend: Vec<(&str, [u8; 3])> = names
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.as_str(), PALETTE[i % PALETTE.len()]))
+            .collect();
+
+        let lay = layout_panel_header(&mut mono_measure, &pb, "[p0] Stress", &legend, badge_w);
+        let badge_left_x = pb.plot_x + pb.plot_w - badge_w;
+        assert!(lay.pill_x + lay.pill_w <= badge_left_x - 8.0 + 1e-3);
+        assert!(lay.lines.len() <= 4);
+        let last_item = lay.lines.last().unwrap().last().unwrap();
+        assert!(!last_item.has_swatch && last_item.text.starts_with('+'));
+        for row in &lay.lines {
+            assert!(line_pixel_width(row) <= lay.pill_w - 8.0 + 1e-3);
+        }
+    }
+
+    #[test]
+    fn prune_empty_drops_missing_panels_and_series_and_reflows_height() {
+        let jsonl = "\
+{\"step\": 100, \"a\": 1.0, \"b\": 2.0, \"y2_only\": 5.0, \"nonpos\": 0.0}\n\
+{\"step\": 200, \"a\": 1.5, \"b\": 2.5, \"y2_only\": 6.0, \"nonpos\": -1.0}\n";
+        let tbl = Table::parse_jsonl("run_a", jsonl, Path::new(".")).unwrap();
+
+        let toon_src = "\
+title: Master 12-Panel Spec
+size: 1800x1520
+cols: 3
+x: step
+smooth: off
+panels[12]{id,kind,title,y,y2,yrange,y2range,scale}:
+  p1,line,Full,\"a,b\",,,,lin
+  p2,line,Partial,\"a_lbl=a,missing_col,b_lbl=b\",,,,lin
+  p3,line,DropY2,a,missing_y2,,0:1,lin|log
+  p4,line,PromoteY2,missing_y,y2_only,,0:10,lin|log
+  p5,line,Keep5,a,,,,lin
+  p6,line,Keep6,b,,,,lin
+  p7,line,Keep7,a,,,,lin
+  p8,scatter,ScatterPartial,\"step:a,step:missing_col\",,,,lin
+  p9,hist,HistPartial,\"b,missing_col\",,,,lin
+  e1,line,EmptyMissing,\"rep_cka_clean,rep_cka_noisy\",,,,lin
+  e2,line,EmptyLogNonPos,nonpos,,,,log
+  e3,hist,EmptyHist,rep_missing_hist,,,,lin
+";
+        let mut spec = RenderSpec::parse_toon(toon_src).unwrap();
+        let rep = prune_empty_panels(&[tbl], &mut spec).unwrap();
+
+        assert_eq!(rep.orig_panels, 12);
+        assert_eq!(rep.kept_panels, 9);
+        assert_eq!(rep.dropped_panels, 3);
+        // Dropped series: p2(1) + p3(1) + p4(1) + p8(1) + p9(1) + e1(2) + e2(1) + e3(1) = 9
+        assert_eq!(rep.dropped_series, 9);
+        assert_eq!(spec.panels.len(), 9);
+
+        // Partial multi-series resolution
+        let p2 = spec.panels.iter().find(|p| p.id == "p2").unwrap();
+        assert_eq!(p2.y_exprs, vec!["a_lbl=a", "b_lbl=b"]);
+
+        // Dangling y2 cleared cleanly
+        let p3 = spec.panels.iter().find(|p| p.id == "p3").unwrap();
+        assert!(p3.y2_exprs.is_empty());
+        assert_eq!(p3.y2_range, None);
+
+        // y2 promoted to y when y is absent
+        let p4 = spec.panels.iter().find(|p| p.id == "p4").unwrap();
+        assert_eq!(p4.y_exprs, vec!["y2_only"]);
+        assert!(p4.y2_exprs.is_empty());
+        assert_eq!(p4.y_scale, YScale::Log);
+        assert_eq!(p4.y_range, Some((0.0, 10.0)));
+
+        // Canvas height reflowed cleanly from 4 rows -> 3 rows
+        assert_eq!(rep.orig_height, 1520);
+        assert!(
+            rep.new_height < 1200 && rep.new_height > 1100,
+            "expected ~1150px for 3/4 rows, got {}",
+            rep.new_height
+        );
+        assert_eq!(spec.height, rep.new_height);
+
+        // Emitted TOON manifest round-trips cleanly
+        let reparsed = RenderSpec::parse_toon(&spec.to_toon()).unwrap();
+        assert_eq!(reparsed.panels.len(), 9);
+        assert_eq!(reparsed.height, rep.new_height);
+    }
+
+    #[test]
+    fn prune_empty_clamps_cols_and_errors_when_all_empty() {
+        let jsonl = "{\"step\": 1, \"ok\": 1.0}\n{\"step\": 2, \"ok\": 2.0}\n";
+        let tbl = Table::parse_jsonl("r", jsonl, Path::new(".")).unwrap();
+
+        let toon_two = "\
+size: 1800x1520
+cols: 3
+x: step
+panels[4]{id,kind,title,y,y2,yrange,y2range,scale}:
+  k1,line,K1,ok,,,,lin
+  k2,line,K2,ok*2,,,,lin
+  e1,line,E1,nope1,,,,lin
+  e2,line,E2,nope2,,,,lin
+";
+        let mut spec = RenderSpec::parse_toon(toon_two).unwrap();
+        let rep = prune_empty_panels(std::slice::from_ref(&tbl), &mut spec).unwrap();
+        assert_eq!(rep.kept_panels, 2);
+        assert_eq!(spec.cols, Some(2));
+        assert!(spec.height < 850);
+
+        let toon_none = "\
+size: 1600x960
+x: step
+panels[2]{id,kind,title,y,y2,yrange,y2range,scale}:
+  e1,line,E1,nope1,,,,lin
+  e2,line,E2,nope2,,,,lin
+";
+        let mut spec_none = RenderSpec::parse_toon(toon_none).unwrap();
+        let err = prune_empty_panels(&[tbl], &mut spec_none).unwrap_err();
+        assert!(err.contains("--prune-empty"));
+    }
 }

@@ -15,7 +15,7 @@ use std::process;
 use std::time::Instant;
 
 use data::Table;
-use render::{render_gallery, render_spec, PanelSpec, SmoothMode, YScale};
+use render::{prune_empty_panels, render_gallery, render_spec, PanelSpec, SmoothMode, YScale};
 use sets::{print_rank_table, select_runs, RunSetFile};
 use summary::run_summary;
 use toon::{parse_dual_scale, parse_range, parse_size, RenderSpec};
@@ -62,6 +62,7 @@ enum Cmd {
         cols: Option<usize>,
         title: Option<String>,
         labels: Vec<String>,
+        prune_empty: bool,
         filter: SetFilter,
     },
     Rank {
@@ -114,6 +115,7 @@ USAGE:
       -p, --panel <spec>    Repeatable: '[line:|scatter:|hist:][Title=][lo:hi][log:]e1,e2 | [lo:hi][log:]e3'
       --size <WxH>          Canvas pixels (default 1600x960)   --cols <N>   --title <text>
       --labels <a,b,c>      Optional short run keys for --overlay (otherwise auto-deduced + short hash ID)
+      --prune-empty         Drop missing series/panels and auto-reflow grid rows & canvas height
       -s, --sets <file>     Named run-sets .toon file (with --set <name>, --where <pred>, --by <expr>, --top <N>)
 
   runviz rank [runs_dir] [-s sets.toon --set <name>] [--where <pred>] [--by max(col)] [--top N] [--json]
@@ -150,6 +152,7 @@ fn parse_render(args: &[String]) -> Result<Cmd, String> {
         (None, None, None, None, None, None, None, None);
     let mut filter = SetFilter::default();
     let mut y_scale = YScale::Linear;
+    let mut prune_empty = false;
     let mut out = PathBuf::from("telemetry.webp");
     let mut i = 0;
     while i < args.len() {
@@ -178,6 +181,7 @@ fn parse_render(args: &[String]) -> Result<Cmd, String> {
                     .filter(|s| !s.is_empty())
                     .collect();
             }
+            "--prune-empty" => prune_empty = true,
             "-h" | "--help" => usage(),
             f if f.starts_with('-') => return Err(format!("unknown flag '{f}'")),
             p => inputs.push(PathBuf::from(p)),
@@ -185,7 +189,7 @@ fn parse_render(args: &[String]) -> Result<Cmd, String> {
         i += 1;
     }
     Ok(Cmd::Render {
-        inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title, labels, filter,
+        inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title, labels, prune_empty, filter,
     })
 }
 
@@ -331,7 +335,7 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
             print_rank_table(&entries, &rank_expr, json)
         }
         Cmd::Render {
-            inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title, labels, filter,
+            inputs, config, overlay, out, x_expr, x_range, y_scale, smooth, panels_raw, size, cols, title, labels, prune_empty, filter,
         } => {
             let mut spec = match config {
                 Some(cp) => RenderSpec::load(&cp)?,
@@ -390,6 +394,21 @@ fn dispatch(cmd: Cmd) -> Result<(), String> {
             } else if spec.panels.is_empty() {
                 for (i, m) in tables[0].auto_metrics(&spec.x, 12).into_iter().enumerate() {
                     spec.panels.push(PanelSpec::parse_cli(&m, i, y_scale)?);
+                }
+            }
+
+            if prune_empty {
+                let rep = prune_empty_panels(&tables, &mut spec)?;
+                if rep.dropped_panels > 0 || rep.dropped_series > 0 {
+                    eprintln!(
+                        "[runviz] pruned {} empty panel(s), {} missing series ({} -> {} panels, height {} -> {})",
+                        rep.dropped_panels,
+                        rep.dropped_series,
+                        rep.orig_panels,
+                        rep.kept_panels,
+                        rep.orig_height,
+                        rep.new_height,
+                    );
                 }
             }
 
