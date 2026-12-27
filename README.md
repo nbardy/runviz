@@ -42,6 +42,8 @@ run.spec("act/h_final", h_final, step=step, kind="cov_eig", top_k=64)
 
 # Visual artifacts & clean flush
 run.media("sheet", "contact_sheet.webp", step=step)
+# Or render/encode/save off the main training thread (PIL.Image, ndarray, Tensor, or callable):
+run.image("sheet", lambda: render_contact_sheet(), step=step, format="webp", quality=92)
 run.flush_hist()
 run.finish()
 ```

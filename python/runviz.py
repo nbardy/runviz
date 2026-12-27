@@ -37,10 +37,12 @@ import os
 from pathlib import Path
 import platform
 import queue
+import re
 import shutil
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -778,6 +780,9 @@ class Run:
         self._hist_jsonl = Path(hist_jsonl) if hist_jsonl is not None else None
         self._hist_client: _HistRingClient | None = None
         self._hist_lock = threading.Lock()
+        self._media_q: queue.Queue[tuple[Any, ...] | None] | None = None
+        self._media_thread: threading.Thread | None = None
+        self._media_lock = threading.Lock()
         self._log_path = self.dir / ("log.jsonl.gz" if self._compress else "log.jsonl")
         self._q: queue.SimpleQueue[dict[str, Any] | None] = queue.SimpleQueue()
 
@@ -1061,10 +1066,134 @@ class Run:
             rec["caption"] = caption
         self._q.put_nowait(rec)
 
+    @staticmethod
+    def _coerce_pil_image(obj: Any) -> Any:
+        from PIL import Image
+
+        if isinstance(obj, Image.Image):
+            return obj
+        arr = obj
+        if hasattr(arr, "detach") and hasattr(arr, "cpu") and hasattr(arr, "numpy"):
+            arr = arr.detach().cpu().numpy()
+        import numpy as np
+
+        np_arr = np.asarray(arr)
+        if np_arr.ndim == 3 and np_arr.shape[0] in (1, 3, 4) and np_arr.shape[-1] not in (1, 3, 4):
+            np_arr = np.transpose(np_arr, (1, 2, 0))
+        if np_arr.ndim == 3 and np_arr.shape[-1] == 1:
+            np_arr = np_arr[..., 0]
+        if np.issubdtype(np_arr.dtype, np.floating):
+            scale = 255.0 if float(np.nanmax(np_arr)) <= 1.0 + 1e-4 else 1.0
+            np_arr = np.clip(np.nan_to_num(np_arr, nan=0.0) * scale, 0.0, 255.0).astype(np.uint8)
+        elif np_arr.dtype != np.uint8:
+            np_arr = np.clip(np_arr, 0, 255).astype(np.uint8)
+        return Image.fromarray(np_arr)
+
+    def _ensure_media_worker(self) -> queue.Queue[tuple[Any, ...] | None]:
+        with self._media_lock:
+            if self._media_q is None:
+                self._media_q = queue.Queue(maxsize=16)
+                self._media_thread = threading.Thread(
+                    target=self._media_worker,
+                    args=(self._media_q,),
+                    daemon=True,
+                    name="runviz-media",
+                )
+                self._media_thread.start()
+            return self._media_q
+
+    def _media_worker(self, mq: queue.Queue[tuple[Any, ...] | None]) -> None:
+        while True:
+            item = mq.get()
+            if item is None:
+                mq.task_done()
+                return
+            try:
+                name, payload, out_path, rel_path, step_i, caption, fmt, quality, lossless, on_done = item
+                img_obj = payload() if callable(payload) else payload
+                pil_img = self._coerce_pil_image(img_obj)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = out_path.with_name(f".{out_path.name}.tmp")
+                save_kw: dict[str, Any] = {}
+                fmt_u = fmt.upper()
+                if fmt_u == "WEBP":
+                    save_kw["quality"] = int(quality)
+                    if lossless:
+                        save_kw["lossless"] = True
+                pil_img.save(tmp_path, format=fmt_u, **save_kw)
+                tmp_path.replace(out_path)
+                self.media(name, rel_path, step=step_i, caption=caption)
+                if on_done is not None:
+                    on_done(out_path)
+            except Exception as exc:
+                sys.stderr.write(f"[runviz-media WARN] failed writing media item: {exc!r}\n")
+            finally:
+                mq.task_done()
+
+    def image(
+        self,
+        name: str,
+        img_or_fn: Any,
+        *,
+        step: int | None = None,
+        caption: str = "",
+        format: str = "webp",
+        quality: int = 92,
+        lossless: bool = False,
+        rel_dir: str = "media",
+        out_path: str | Path | None = None,
+        on_done: Callable[[Path], Any] | None = None,
+    ) -> Path:
+        """Async off-main-thread image render/encode/save + `_media` JSONL logging.
+
+        Accepts a `PIL.Image`, `np.ndarray`, `torch.Tensor` (detached/moved off GPU without
+        blocking), OR a zero-arg pure-CPU callable `fn() -> PIL.Image | np.ndarray` so heavy
+        rasterization and WebP encoding run completely off the training thread.
+        """
+        s = self.step if step is None else int(step)
+        ext = str(format).strip().lower().lstrip(".")
+        if ext == "jpg":
+            ext = "jpeg"
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name).strip()) or "image"
+        if out_path is not None:
+            dst = Path(out_path)
+            try:
+                rel_s = dst.resolve().relative_to(self.dir.resolve()).as_posix()
+            except Exception:
+                rel_s = str(dst)
+        else:
+            rel_s = f"{rel_dir.strip('/')}/{safe_name}/step-{s:08d}.{ext}"
+            dst = self.dir / rel_s
+
+        payload = img_or_fn
+        # Detach GPU tensor onto CPU before handing to background thread so GPU storage frees immediately.
+        if (not callable(payload)) and hasattr(payload, "detach") and hasattr(payload, "cpu"):
+            payload = payload.detach().to(device="cpu", non_blocking=True)
+
+        mq = self._ensure_media_worker()
+        mq.put((name, payload, dst, rel_s, s, caption, ext, int(quality), bool(lossless), on_done))
+        return dst
+
+    def flush_media(self, timeout: float = 30.0) -> bool:
+        """Wait for all queued off-thread image renders/writes to complete."""
+        mq = self._media_q
+        if mq is None:
+            return True
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        while mq.unfinished_tasks > 0:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+        return True
+
     def finish(self) -> None:
         if self._closed:
             return
         self._closed = True
+        if self._media_q is not None:
+            self._media_q.put(None)
+            if self._media_thread is not None and self._media_thread.is_alive():
+                self._media_thread.join(timeout=30.0)
         if self._hist_client is not None:
             self._hist_client.close()
         self._q.put_nowait(None)
